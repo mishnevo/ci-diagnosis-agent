@@ -36,6 +36,23 @@ def add_arguments(commands):
     p.add_argument("--out", type=Path, help="new or empty output directory")
 
 
+def conclusions(result):
+    rows = []
+    for step in result.get("rounds", [{"investigation": result}]):
+        finding = step.get("investigation", {}).get("diagnosis")
+        if not finding:
+            continue
+        row = {key: finding[key] for key in ("key", "category", "location")}
+        if "candidate" in step:
+            row["candidate"] = step["candidate"]
+        elif "decision" in step:
+            decision = step["decision"]
+            row["outcome"] = decision["outcome"]
+            row["action"] = {k: v for k, v in decision["action"].items() if k not in {"patch", "check"}}
+        rows.append(row)
+    return rows
+
+
 def execute(args):
     budget = Budget(max_probes=args.max_probes, max_api_calls=args.max_api_calls, max_reruns=args.max_reruns,
                     seconds=args.seconds, reserve_seconds=args.reserve_seconds, max_model_calls=args.max_model_calls,
@@ -64,9 +81,13 @@ def execute(args):
     else:
         result = run_local_transfer(args.project, budget, args.policy, adviser)
     result["provider"] = args.provider
+    result["model"] = adviser.transport.model if adviser else None
+    diagnoses = conclusions(result)
+    result["compound"] = len({(row["category"], row["location"]) for row in diagnoses}) > 1
     result["limits"] = {key: getattr(budget, key) for key in ("max_probes", "max_api_calls", "max_reruns",
                                                               "seconds", "reserve_seconds", "max_model_calls", "max_tokens")}
     write_json(out / "investigation.json", result)
-    print(json.dumps({"status": result["status"], "report": str((out / "investigation.json").resolve()),
+    print(json.dumps({"status": result["status"], "diagnoses": diagnoses,
+                      "report": str((out / "investigation.json").resolve()),
                       "usage": result["usage"]}, ensure_ascii=False))
     return int(result["status"] not in {"healthy", "handoff_passed", "confirmed", "verified_repair", "clarify_requirement"})

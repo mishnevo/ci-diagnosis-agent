@@ -134,7 +134,7 @@ def investigate(*, context, probes, initial, read: Callable[[str], Fact], budget
             stop = "budget_exhausted"
             break
         if not active:
-            stop = "contradictory_evidence"
+            stop = "no_supported_hypothesis"
             break
         if len(active) == 1 and all(q in facts and facts[q].value in active[0].predictions[q] for q in active[0].required):
             winner, stop = active[0], "confirmed"

@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import urllib.error
 import urllib.request
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -99,7 +98,9 @@ class Adviser:
         budget.charged_tokens += actual
         if budget.charged_tokens > budget.max_tokens:
             return {}, {"phase": phase, "status": "budget_exceeded", "charged_tokens": actual}
-        return reply, {"phase": phase, "status": "received", "charged_tokens": actual}
+        return reply, {"phase": phase, "status": "received", "charged_tokens": actual,
+                       "reported_tokens": used if type(used) is int and used > 0 else None,
+                       "max_completion_tokens": output_limit}
 
     def hypotheses(self, request, budget):
         reply, event = self.ask("hypotheses", request, budget)

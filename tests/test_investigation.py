@@ -1,4 +1,3 @@
-import copy
 import json
 import shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +8,7 @@ import pytest
 
 from ci_agent.adviser import Adviser, ChatCompletions
 from ci_agent.investigation import Budget, Fact, Probe, hypothesis, investigate
+from ci_agent.investigate_cli import conclusions
 from ci_agent.observations import read_json, write_json
 from ci_agent.python_investigation import run_python_project
 from ci_agent.transfer import HYPOTHESES, PROBES, run_local_transfer
@@ -47,6 +47,7 @@ def test_compound_and_verification_budget(tmp_path):
     assert [(r["candidate"]["key"]) for r in report["rounds"] if "candidate" in r] == ["publish_name", "consume_name"]
     assert not report["rounds"][1]["verification"]["confirmed"]
     assert report["rounds"][2]["verification"]["confirmed"]
+    assert [r["location"] for r in conclusions(report)] == ["publication", "consumer"]
     stopped = run_local_transfer(project, Budget(max_reruns=1))
     assert stopped["status"] == "verification_budget_exhausted" and stopped["usage"]["verification_runs"] == 1
 
@@ -128,6 +129,7 @@ def test_http_provider_proposes_reversed_comparison_and_real_tests_verify(tmp_pa
     assert result["status"] == "verified_repair" and budget.model_calls == 2 and budget.charged_tokens == 150
     decision = result["rounds"][0]["decision"]
     assert decision["proposal_source"] == "model" and decision["action"]["replacement"] == "limit >= amount"
+    assert result["rounds"][0]["investigation"]["trace"][-1]["provider"]["operator_decision"] == ">="
     assert result["rounds"][1]["verification"]["confirmed"]
     assert len(messages) == 2 and all(p == "/v1/chat/completions" for p, _ in messages)
     assert "return limit > amount" in path.read_text()

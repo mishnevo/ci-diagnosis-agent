@@ -86,6 +86,23 @@ def test_partial_inventory_and_duplicate_records_are_unknown():
         stage_record('CI-TRANSFER produce {}\nCI-TRANSFER produce {}','produce')
 
 
+def test_ordinary_java_error_supplies_symptom_but_not_a_receipt_inventory(monkeypatch):
+    api = RecordedActions()
+    fetch = api.get
+
+    def job(path):
+        if path == "jobs/2/logs":
+            return b"Error: Unable to access jarfile old.jar\n"
+        return fetch(path)
+
+    monkeypatch.setattr(api, "get", job)
+    source = ActionsTransfer(api, "u/r", 71, 1, "Build", "Consume", "bundle", "service.jar")
+    result = diagnose_transfer(source, "service.jar", Budget(), "adaptive")
+    assert result["context"]["symptom"] == "missing"
+    assert result["status"] == "insufficient_evidence" and result["diagnosis"] is None
+    assert result["observations"]["received"]["value"] is None
+
+
 def test_walks_all_pages_and_counts_api_requests(monkeypatch):
     api = ActionsAPI("u/r", Budget(max_api_calls=2))
     pages = {"1":[{"n":i} for i in range(100)],"2":[{"n":100}]}

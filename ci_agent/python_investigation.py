@@ -81,10 +81,12 @@ def permitted_decision(record, finding, adviser, budget):
         request = {"expression": edit["original"], "file": edit["file"], "line": edit["line"],
                    "inclusive": record["contract"]["inclusive"], "observations": finding["observations"]}
         reply, event = adviser.ask("comparison", request, budget)
-        finding["trace"].append({"provider": event})
         op = reply.get("operator")
+        event["operator_decision"] = "abstained" if op is None else "rejected"
+        finding["trace"].append({"provider": event})
         if not isinstance(op, str) or op not in edits:
             return None
+        event["operator_decision"] = op
         edit = edits[op]
     return {"outcome": "recommend_code", "category": "C5", "reason": "The tested function excludes an inclusive boundary.",
             "action": edit, "proposal_source": "model" if adviser else "profile"}
