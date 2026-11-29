@@ -1,0 +1,241 @@
+[
+  {
+    "id": "py-service-host",
+    "kind": "incident",
+    "profile": "python-limit",
+    "faults": [
+      "bad-host"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C3",
+      "outcome": "repair_ci",
+      "location": "demo/ci.json#service_host",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "java-rules-path",
+    "kind": "incident",
+    "profile": "java-maven",
+    "faults": [
+      "bad-rules"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C1",
+      "outcome": "repair_ci",
+      "location": "ci.json#rules_path",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "java-jar-name",
+    "kind": "incident",
+    "profile": "java-maven",
+    "faults": [
+      "bad-jar"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C1",
+      "outcome": "repair_ci",
+      "location": "ci.json#artifact_path",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "java-release",
+    "kind": "incident",
+    "profile": "java-maven",
+    "faults": [
+      "bad-release"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C2",
+      "outcome": "repair_ci",
+      "location": "ci.json#release",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "py-temporary-http",
+    "kind": "incident",
+    "profile": "python-limit",
+    "faults": [
+      "one-503"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C4",
+      "outcome": "retry_once",
+      "location": "limit-service",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "py-boundary",
+    "kind": "incident",
+    "profile": "python-limit",
+    "faults": [
+      "strict-limit"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C5",
+      "outcome": "recommend_code",
+      "location": "demo/policy.py:15",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "py-ambiguous-limit",
+    "kind": "incident",
+    "profile": "python-limit",
+    "faults": [
+      "strict-limit",
+      "ambiguous"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C5",
+      "outcome": "clarify_requirement",
+      "location": "demo/contract.json#inclusive",
+      "confirmed": null,
+      "followup": null
+    }
+  },
+  {
+    "id": "java-braces",
+    "kind": "incident",
+    "profile": "java-maven",
+    "faults": [
+      "unbraced-if"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C5",
+      "outcome": "recommend_code",
+      "location": "src/main/java/study/RefundPolicy.java:5",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "java-compile",
+    "kind": "incident",
+    "profile": "java-maven",
+    "faults": [
+      "misspelled-argument"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C5",
+      "outcome": "recommend_code",
+      "location": "src/main/java/study/RefundPolicy.java:8",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "java-refund-cap",
+    "kind": "incident",
+    "profile": "java-maven",
+    "faults": [
+      "missing-cap"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C5",
+      "outcome": "recommend_code",
+      "location": "src/main/java/study/RefundPolicy.java:8",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "py-address-and-boundary",
+    "kind": "compound",
+    "profile": "python-limit",
+    "faults": [
+      "bad-host",
+      "strict-limit"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C3",
+      "outcome": "repair_ci",
+      "location": "demo/ci.json#service_host",
+      "confirmed": false,
+      "followup": "recommend_code"
+    }
+  },
+  {
+    "id": "py-healthy",
+    "kind": "control",
+    "profile": "python-limit",
+    "faults": [],
+    "expected": {
+      "exit": 0,
+      "category": null,
+      "outcome": "healthy",
+      "location": null,
+      "confirmed": null,
+      "followup": null
+    }
+  },
+  {
+    "id": "java-healthy",
+    "kind": "control",
+    "profile": "java-maven",
+    "faults": [],
+    "expected": {
+      "exit": 0,
+      "category": null,
+      "outcome": "healthy",
+      "location": null,
+      "confirmed": null,
+      "followup": null
+    }
+  },
+  {
+    "id": "py-renamed-boundary",
+    "kind": "control",
+    "profile": "python-limit",
+    "faults": [
+      "rename-function",
+      "strict-limit"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": "C5",
+      "outcome": "recommend_code",
+      "location": "demo/policy.py:15",
+      "confirmed": true,
+      "followup": "healthy"
+    }
+  },
+  {
+    "id": "py-persistent-http",
+    "kind": "control",
+    "profile": "python-limit",
+    "faults": [
+      "persistent-503"
+    ],
+    "expected": {
+      "exit": 1,
+      "category": null,
+      "outcome": "insufficient_evidence",
+      "location": null,
+      "confirmed": null,
+      "followup": null
+    }
+  }
+]

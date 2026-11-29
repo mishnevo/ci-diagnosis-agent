@@ -16,17 +16,24 @@ def gh(*arguments):
     return result.stdout
 
 
-def run_evidence(repository, run_id, attempt=None):
+def run_evidence(repository, run_id, attempt=None, case=None):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or run_id < 1:
         raise ValueError("Expected OWNER/REPO and a positive Actions run ID")
     run = json.loads(gh("api", f"repos/{repository}/actions/runs/{run_id}"))
     attempt = attempt if attempt is not None else run["run_attempt"]
     if not 1 <= attempt <= run["run_attempt"]:
         raise ValueError("Attempt number is outside the run history")
-    name = f"ci-evidence-{run_id}-{attempt}"
+    if case is not None and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", case):
+        raise ValueError("Invalid case ID")
+    prefix = "ci-series" if case else "ci-evidence"
+    name = f"{prefix}-{run_id}-{attempt}"
     with tempfile.TemporaryDirectory(prefix="ci-actions-") as directory:
         gh("run", "download", str(run_id), "--repo", repository, "--name", name, "--dir", directory)
-        evidence_files = list(Path(directory).rglob("evidence.json"))
+        if case is not None:
+            file = Path(directory) / case / "original" / "evidence.json"
+            evidence_files = [file] if file.is_file() else []
+        else:
+            evidence_files = list(Path(directory).rglob("evidence.json"))
         if len(evidence_files) != 1:
             raise ValueError("Expected one original evidence.json in the run artifact")
         evidence = read_json(evidence_files[0])
