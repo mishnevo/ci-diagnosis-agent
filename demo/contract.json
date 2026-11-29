@@ -1,0 +1,9 @@
+{
+  "limit": 100,
+  "inclusive": true,
+  "checks": {
+    "below": "test_policy::test_below_limit",
+    "at": "test_policy::test_at_limit",
+    "above": "test_policy::test_above_limit"
+  }
+}
