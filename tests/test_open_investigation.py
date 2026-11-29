@@ -1,0 +1,186 @@
+import difflib
+import io
+import json
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from zipfile import ZipFile
+
+import pytest
+
+from ci_agent.adviser import Adviser
+from ci_agent.investigation import Budget, Unavailable
+from ci_agent.observations import read_json
+from ci_agent.open_investigation import Replay, investigate
+from ci_agent.open_sources import Evidence, Revision, RunEvidence, archive_text, observe
+from ci_agent.open_verify import Contract, apply_patch
+from experiments.open_pilot import git, prepare
+
+
+@pytest.fixture
+def incident(tmp_path):
+    prepare(tmp_path, "archive")
+    return Revision(tmp_path / "project")
+
+
+def inspect(tool, **args):
+    return {"kind": "inspect", "tool": tool, "args": args, "hypothesis": "Inspect the incident.",
+            "expect": "Find evidence distinguishing the possible explanations."}
+
+
+def test_live_pilot_prepares_only_incident_and_verification_contract(tmp_path):
+    prepare(tmp_path, "money", record=False)
+    assert {p.name for p in tmp_path.iterdir()} == {"project", "contract.json"}
+    tracked = git(tmp_path / "project", "ls-files").splitlines()
+    assert tracked == ["release.txt", "src/Refund.java", "tests/check.py"]
+    assert set(read_json(tmp_path / "contract.json")) == {"target", "editable", "protected", "checks"}
+
+
+def test_live_http_protocol_chooses_filename_from_previous_log(incident, tmp_path, monkeypatch):
+    # A unique key in the operator-supplied log is found only after the first model turn.
+    log = tmp_path / "build.txt"
+    log.write_text("look in ci/package.toml\nSECRET=local-api-secret\n")
+    calls = []
+    class Model(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            wire = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert self.headers["Authorization"] == "Bearer local-api-secret"
+            assert self.path == "/v1/chat/completions"
+            request = json.loads(wire["messages"][1]["content"])
+            assert "local-api-secret" not in json.dumps(request)
+            history = request["history"]
+            calls.append(history)
+            if not history:
+                msg = inspect("log", name=request["incident"]["logs"][0])
+            elif len(history) == 1:
+                path = history[-1]["text"].split("look in ")[1].splitlines()[0]
+                msg = inspect("file", path=path)
+            elif len(history) == 2:
+                msg = {"kind": "diagnose", "cause": "unseen explanation", "evidence": [{"id": "E2", "quote": "invented"}]}
+            else:
+                assert "absent" in history[-1]["feedback"]
+                msg = {"kind": "diagnose", "cause": "An arbitrary diagnosis grounded in the incident setting.",
+                       "evidence": [{"id": "E2", "quote": 'format = "zip"'}]}
+            packet = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": json.dumps(msg)}}],
+                                 "usage": {"total_tokens": 60}}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(packet)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        t = Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        monkeypatch.setenv("CI_AGENT_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("CI_AGENT_MODEL", "fixture")
+        monkeypatch.setenv("CI_AGENT_API_KEY", "local-api-secret")
+        try:
+            cmd = [sys.executable, "-m", "ci_agent", "investigate-open", "--project", str(incident.root),
+                   "--log", str(log), "--out", str(tmp_path / "out")]
+            subprocess.run(cmd, check=True, capture_output=True, timeout=20)
+        finally:
+            server.shutdown()
+            t.join()
+    report = read_json(tmp_path / "out/investigation.json")
+    assert len(calls) == 4 and report["provider"] == "chat-completions"
+    assert report["status"] == "diagnosis_only" and report["usage"]["charged_tokens"] == 240
+    assert report["observations"]["E1"]["text"].endswith("SECRET=[redacted]")
+    assert not (tmp_path / "out/verified.patch").exists()
+
+
+def test_snapshot_and_patch_scope(incident, tmp_path):
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (incident.root / "ci/package.toml").write_text("dirty working tree")
+    (incident.root / "untracked.txt").write_text("outside the incident")
+    incident.snapshot(snapshot)
+    assert 'format = "zip"' in (snapshot / "ci/package.toml").read_text()
+    assert not (snapshot / "untracked.txt").exists()
+    contract = Contract(tmp_path / "contract.json")
+    contract.editable = ["*"]
+    target = "tests/check.py"
+    original = (snapshot / target).read_text()
+    patch = "".join(difflib.unified_diff(original.splitlines(True), ["print('PASS')\n"],
+                                         fromfile="a/"+target, tofile="b/"+target))
+    with pytest.raises(ValueError, match="protected"):
+        apply_patch(snapshot, patch, contract, incident)
+    assert (snapshot / target).read_text() == original
+    with pytest.raises(ValueError):
+        observe(incident, Evidence(), "file", {"path": "../secret"})
+    (incident.root / "shortcut").symlink_to(tmp_path.parent)
+    git(incident.root, "add", "shortcut")
+    git(incident.root, "commit", "-qm", "symbolic link")
+    with pytest.raises(ValueError, match="symlinks"):
+        Revision(incident.root).snapshot(tmp_path / "other")
+
+
+def test_unknowns_budgets_and_abstention(incident, tmp_path):
+    turns = [inspect("file", path="never-existed"), inspect("file", path="never-existed"),
+             {"kind": "stop", "reason": "No trustworthy observation in the selected revision."}]
+    def run(limit):
+        return investigate(incident, Evidence(), Adviser(Replay(turns)), Budget(max_tokens=60000, max_model_calls=limit))
+    report = run(3)
+    assert report["status"] == "insufficient_evidence" and not report["observations"] and not report["diagnosis"]
+    assert report["usage"]["probes"] == 1 and "already attempted" in report["events"][1]["feedback"]
+    assert run(1)["status"] == "budget_exhausted"
+
+
+def test_failed_or_healthy_candidates_never_marked_verified(incident, tmp_path):
+    replay = read_json(tmp_path / "replay.json")
+    good = replay[-1]
+    wrong = {**good, "patch": good["patch"].replace('+format = "gztar"', '+format = "tar"')}
+    assert wrong["patch"] != good["patch"]
+    # Exercise the decision loop independently of the host's available isolation backend.
+    class Check:
+        contract = Contract(tmp_path / "contract.json")
+        calls = []
+        def run(self, patch, budget):
+            self.calls.append(patch)
+            ok = patch == good["patch"]
+            return {"passed": ok, "checks": [{"name": "consumer", "state": "passed" if ok else "failed",
+                    "output": "not a gzip file" if patch is None else "still unreadable", "matches_failure": True}]}
+    checker = Check()
+    turns = [*replay[:-1], wrong, inspect("log", name="@candidate1/consumer"), good]
+    result = investigate(incident, Evidence(), Adviser(Replay(turns)), Budget(max_model_calls=12, max_tokens=180000), checker)
+    assert result["status"] == "verified_repair" and result["attempts"][0]["verification"]["passed"] is False
+    assert result["observations"]["E6"]["text"].endswith("still unreadable")
+    assert checker.calls == [None, wrong["patch"], good["patch"]]
+    def passed(patch, budget):
+        return {"checks": [{"name": "consumer", "state": "passed", "output": "already green", "matches_failure": False}]}
+    checker.run = passed
+    healthy = investigate(incident, Evidence(), Adviser(Replay([])), Budget(), checker)
+    assert healthy["status"] == "not_reproduced" and healthy["usage"]["model_calls"] == 0
+
+
+def test_run_evidence_is_bound_to_sha_attempt_and_reads_ordinary_logs_and_xml(incident):
+    buf = io.BytesIO()
+    with ZipFile(buf, "w") as z:
+        z.writestr("reports/tests.xml", '<failure message="an arbitrary error"/>')
+    payload = buf.getvalue()
+    class API:
+        def metadata(self, path):
+            attempt = 1 if path.endswith("attempts/1") else 2
+            return {"id": 9, "run_attempt": attempt, "head_sha": incident.sha, "repository": {"full_name": "a/b"},
+                    "run_started_at": f"2026-11-2{attempt}T09:00:00Z"}
+        def listing(self, path, key):
+            if key == "jobs":
+                return [{"id": 5, "run_id": 9, "run_attempt": 1, "head_sha": incident.sha,
+                         "name": "any tool", "steps": [{"name": "run", "conclusion": "failure"}]}]
+            return [{"id": i, "name": "reports", "created_at": f"2026-11-2{i}T10:00:00Z"} for i in (1, 2)]
+        def get(self, path):
+            return b"phase started\narbitrary compiler message\n" if path == "jobs/5/logs" else payload
+    with pytest.raises(Unavailable, match="revision"):
+        RunEvidence(API(), "a/b", 9, 1, "wrong")
+    source = RunEvidence(API(), "a/b", 9, 1, incident.sha)
+    assert source.context["logs"][0]["failed_steps"] == ["run"]
+    assert "compiler message" in observe(incident, source, "log", {"name":"5","find":"compiler"})
+    assert source.names() == ["1 reports"]
+    assert "tests.xml" in observe(incident, source, "artifact", {"name":"1"})
+    assert "arbitrary error" in observe(incident, source, "artifact", {"name":"1","member":"reports/tests.xml"})
+    with pytest.raises(ValueError):
+        source.archive("2")
+    with pytest.raises(ValueError):
+        archive_text(b"invalid ZIP", None)

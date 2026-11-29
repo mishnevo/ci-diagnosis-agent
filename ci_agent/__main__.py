@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .diagnosis import decide
 from .github import run_evidence
+from . import investigate_cli, open_cli
 from .observations import read_json
 from .pilot import run_pilot
 from .trials import PROFILES, run_trial
@@ -14,6 +15,8 @@ from .trials import PROFILES, run_trial
 def main():
     parser = argparse.ArgumentParser(description="Diagnose and verify CI failures in the supported project profiles.")
     commands = parser.add_subparsers(dest="command", required=True)
+    investigate_cli.add_arguments(commands)
+    open_cli.add_arguments(commands)
     pilot = commands.add_parser("pilot", help="run the real tests and check a permitted CI repair")
     pilot.add_argument("--project", type=Path, default=Path("demo"))
     pilot.add_argument("--out", type=Path, default=Path("results"))
@@ -30,6 +33,10 @@ def main():
     remote.add_argument("--case", help="case ID in the development-series artifact")
     args = parser.parse_args()
     try:
+        if args.command == "investigate-open":
+            return open_cli.execute(args)
+        if args.command == "investigate":
+            return investigate_cli.execute(args)
         if args.command == "trial":
             result = run_trial(args.profile, args.project, args.out)
             print(json.dumps(result, ensure_ascii=False, indent=2))
