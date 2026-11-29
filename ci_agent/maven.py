@@ -96,7 +96,9 @@ def observe(project, out):
         (out / "artifact.log").write_text(message, encoding="utf-8")
     return {
         "schema": 2, "profile": "java-maven", "contract": spec, "ci": cfg,
-        "runtime": {"maven": maven_version()}, "command": cmd,
+        "runtime": {"maven": maven_version(),
+                    "offline": bool({"-o", "--offline"}.intersection(os.getenv("MAVEN_ARGS", "").split()))},
+        "command": cmd,
         "run": {"repository": os.getenv("GITHUB_REPOSITORY"), "sha": os.getenv("GITHUB_SHA"),
                 "id": os.getenv("GITHUB_RUN_ID"), "attempt": os.getenv("GITHUB_RUN_ATTEMPT")},
         "rules": {"source_sha256": digest(rules), "published_sha256": digest(published),
