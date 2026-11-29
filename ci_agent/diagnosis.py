@@ -56,7 +56,7 @@ def tested_function(record):
     return targets.pop() if len(targets) == 1 else None
 
 
-def boundary_edit(source, target):
+def boundary_edit(source, target, operator="<="):
     """Recognise the supported return expression and change only its comparison token."""
     try:
         tree = ast.parse(source)
@@ -71,13 +71,19 @@ def boundary_edit(source, target):
     expr = returns[0]
     args = functions[0].args.posonlyargs + functions[0].args.args
     locals_assigned = {n.id for n in ast.walk(functions[0]) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
-    if not (len(args) == 1 and isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.Lt)
-            and isinstance(expr.left, ast.Name) and expr.left.id == args[0].arg
-            and isinstance(expr.comparators[0], ast.Name) and expr.comparators[0].id in locals_assigned
-            and expr.lineno == expr.end_lineno):
+    if not (len(args) == 1 and isinstance(expr, ast.Compare) and len(expr.ops) == 1 and expr.lineno == expr.end_lineno):
+        return None
+    if operator == "<=" and isinstance(expr.ops[0], ast.Lt):
+        argument, bound = expr.left, expr.comparators[0]
+    elif operator == ">=" and isinstance(expr.ops[0], ast.Gt):
+        bound, argument = expr.left, expr.comparators[0]
+    else:
+        return None
+    if not (isinstance(argument, ast.Name) and argument.id == args[0].arg
+            and isinstance(bound, ast.Name) and bound.id in locals_assigned):
         return None
     original = ast.get_source_segment(source, expr)
-    replacement = original.replace("<", "<=", 1)
+    replacement = original.replace(operator[0], operator, 1)
     lines = source.splitlines(keepends=True)
     # AST column offsets are UTF-8 bytes, including indentation.
     line = lines[expr.lineno - 1].encode("utf-8")
