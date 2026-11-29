@@ -12,4 +12,4 @@ def allowed(amount: int) -> bool:
         limit = int(response.read())
     finally:
         connection.close()
-    return amount <= limit
+    return amount < limit
