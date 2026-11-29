@@ -32,19 +32,26 @@ def protected_hashes(project):
 
 
 @contextmanager
-def limit_service(value):
+def limit_service(value, status_sequence=()):
     requests = []
+    statuses = []
+    pending = iter(status_sequence)
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path != "/limit":
                 self.send_error(404)
                 return
+            status = next(pending, 200)
+            statuses.append(status)
+            if status != 200:
+                self.send_error(status)
+                return
+            requests.append(value)
             body = str(value).encode("ascii")
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            requests.append(value)
             self.wfile.write(body)
 
         def log_message(self, *args):
@@ -54,7 +61,7 @@ def limit_service(value):
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         worker.start()
         try:
-            yield server.server_address, requests
+            yield server.server_address, requests, statuses
         finally:
             server.shutdown()
             worker.join()
@@ -91,7 +98,7 @@ def read_tests(report):
     return records
 
 
-def observe(project, output):
+def observe(project, output, *, status_sequence=()):
     project = project.resolve()
     output.mkdir(parents=True, exist_ok=True)
     contract = read_json(project / "contract.json")
@@ -104,7 +111,7 @@ def observe(project, output):
                "-p", "no:cacheprovider", "-o", "junit_family=xunit2", f"--junitxml={report}", "test_policy.py"]
     before = protected_hashes(project)
     started = time.monotonic()
-    with limit_service(contract["limit"]) as ((live_host, port), requests):
+    with limit_service(contract["limit"], status_sequence) as ((live_host, port), requests, statuses):
         env = {**os.environ, "LIMIT_SERVICE": f"{host}:{port}", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
                "PYTEST_ADDOPTS": "", "PYTHONDONTWRITEBYTECODE": "1"}
         try:
@@ -117,6 +124,7 @@ def observe(project, output):
                 captured = captured.decode("utf-8", "replace")
             exit_code, log = 124, captured + "\nTest process timed out after 45 s.\n"
         test_responses = requests.copy()
+        test_statuses = statuses.copy()
         expected_probe = probe(live_host, port)
         configured_probe = probe(host, port)
     (output / "pytest.txt").write_text(log, encoding="utf-8")
@@ -130,10 +138,12 @@ def observe(project, output):
         "run": {"repository": os.getenv("GITHUB_REPOSITORY"), "sha": os.getenv("GITHUB_SHA"),
                 "id": os.getenv("GITHUB_RUN_ID"), "attempt": os.getenv("GITHUB_RUN_ATTEMPT")},
         "service": {"advertised_host": live_host, "port": port, "advertised_probe": expected_probe,
-                    "configured_probe": configured_probe, "test_responses": test_responses},
+                    "configured_probe": configured_probe, "test_responses": test_responses,
+                    "test_http_statuses": test_statuses},
         "execution": {"exit_code": exit_code, "tests": read_tests(report),
                       "seconds": round(time.monotonic() - started, 3)},
         "source": (project / "policy.py").read_text(encoding="utf-8"),
+        "test_source": (project / "test_policy.py").read_text(encoding="utf-8"),
         "protected_before": before, "protected_after": protected_hashes(project),
     }
     return record

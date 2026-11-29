@@ -1,0 +1,5 @@
+{
+  "rules_path": "target/ci-input/checkstyle.xml",
+  "release": 21,
+  "artifact_path": "target/refunds.jar"
+}

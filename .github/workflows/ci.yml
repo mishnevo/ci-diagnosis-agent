@@ -39,3 +39,38 @@ jobs:
           name: ci-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: results/
           if-no-files-found: error
+
+  series:
+    name: Python and Maven incident pilot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pytest
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Collect and evaluate the labelled cases
+        run: |
+          export JAVA_HOME="${JAVA_HOME_21_X64:?JDK 21 is required}"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          mvn -v
+          python -m experiments.pilot --out results/series
+
+      - name: Write pilot results to the job summary
+        if: ${{ !cancelled() && hashFiles('results/series/summary.md') != '' }}
+        run: cat results/series/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve original failures and verification evidence
+        if: ${{ !cancelled() && hashFiles('results/series/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-series-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/series/
+          if-no-files-found: error

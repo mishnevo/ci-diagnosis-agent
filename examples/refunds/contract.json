@@ -1,0 +1,10 @@
+{
+  "release": 21,
+  "refund_cap": 100,
+  "rules_source": "config/checkstyle.xml",
+  "published_rules": "target/ci-input/checkstyle.xml",
+  "source": "src/main/java/study/RefundPolicy.java",
+  "class_entry": "study/RefundPolicy.class",
+  "test_class": "study.RefundPolicyTest",
+  "tests": ["negative", "belowCap", "atCap", "aboveCap"]
+}
