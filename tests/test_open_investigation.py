@@ -29,6 +29,14 @@ def inspect(tool, **args):
             "expect": "Find evidence distinguishing the possible explanations."}
 
 
+def test_live_pilot_prepares_only_incident_and_verification_contract(tmp_path):
+    prepare(tmp_path, "money", record=False)
+    assert {p.name for p in tmp_path.iterdir()} == {"project", "contract.json"}
+    tracked = git(tmp_path / "project", "ls-files").splitlines()
+    assert tracked == ["release.txt", "src/Refund.java", "tests/check.py"]
+    assert set(read_json(tmp_path / "contract.json")) == {"target", "editable", "protected", "checks"}
+
+
 def test_live_http_protocol_chooses_filename_from_previous_log(incident, tmp_path, monkeypatch):
     # A unique key in the operator-supplied log is found only after the first model turn.
     log = tmp_path / "build.txt"

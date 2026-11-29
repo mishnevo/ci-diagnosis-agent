@@ -34,7 +34,7 @@ def git(project, *args):
     return subprocess.check_output(["git", "-C", str(project), *args], text=True)
 
 
-def prepare(folder, name):
+def prepare(folder, name, *, record=True):
     spec = CASES[name]
     project = folder / "project"
     shutil.copytree(FIXTURES / name, project)
@@ -57,6 +57,8 @@ def prepare(folder, name):
     # The operator specifies the failed check, not its cause. Gold and replay live OUTSIDE project/.
     write_json(folder / "contract.json", {"target": spec["target"], "editable": [spec["editable"]],
                                           "protected": ["tests/*"], "checks": checks})
+    if not record:
+        return
     patch = "".join(difflib.unified_diff(bad.splitlines(True), good.splitlines(True),
                                          fromfile="a/" + spec["path"], tofile="b/" + spec["path"]))
 
@@ -76,25 +78,31 @@ def prepare(folder, name):
     write_json(folder / "replay.json", turns)
 
 
-def run(folder, name, image=None):
+def run(folder, name, image=None, provider="replay"):
     folder = folder.resolve()
     cmd = [sys.executable, "-m", "ci_agent", "investigate-open", "--project", str(folder / "project"),
-           "--replay", str(folder / "replay.json"), "--contract", str(folder / "contract.json"),
-           "--out", str(folder / "result")]
+           "--contract", str(folder / "contract.json"), "--out", str(folder / "result")]
+    cmd += ["--replay", str(folder / "replay.json")] if provider == "replay" else ["--provider", provider]
     if image:
         cmd += ["--image", image]
     proc = subprocess.run(cmd, check=False)
-    report = read_json(folder / "result/investigation.json")
+    report_path = folder / "result/investigation.json"
+    if not report_path.exists():
+        raise RuntimeError(f"{name}: investigator stopped before producing a report (exit {proc.returncode})")
+    report = read_json(report_path)
     spec = CASES[name]
-    if report["status"] != "verified_repair":
-        raise RuntimeError(f"{name}: {report['status']}: {report.get('reason')}; see {folder}/result/investigation.json")
-    checks = report["attempts"][-1]["verification"]["checks"]
-    match = (proc.returncode == 0 and spec["failure"] in report["baseline"]["checks"][0]["output"]
-             and all(c["state"] == "passed" for c in checks) and report["diagnosis"]["cause"] == spec["cause"]
-             and report["attempts"][-1]["verification"]["changed"] == [spec["path"]]
+    last = report["attempts"][-1] if report["attempts"] else {}
+    outcome = last.get("verification", {})
+    checks = outcome.get("checks", [])
+    original = report["baseline"]["checks"][0]
+    match = (report["status"] == "verified_repair" and proc.returncode == 0 and original["state"] == "failed"
+             and spec["failure"] in original.get("output", "") and outcome.get("passed") is True
              and not git(folder / "project", "status", "--porcelain"))
+    if provider == "replay":
+        match = bool(match and report["diagnosis"]["cause"] == spec["cause"] and outcome["changed"] == [spec["path"]])
     return {"case": name, "provider": report["provider"], "status": report["status"], "match": match,
-            "initial": report["baseline"]["checks"][0]["state"], "checks": [c["name"] for c in checks],
+            "initial": original["state"], "checks": [c["name"] for c in checks], "changed": outcome.get("changed", []),
+            "cause_assessment": "scripted response" if provider == "replay" else "review cited evidence separately",
             "observations": len(report["observations"]), "model_turns": report["usage"]["model_calls"]}
 
 
@@ -102,15 +110,16 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", type=Path, required=True, help="new directory for incident repos, transcripts and reports")
     p.add_argument("--image", help="locally available verification toolchain image")
+    p.add_argument("--provider", choices=("replay", "chat-completions"), default="replay")
     p.add_argument("--prepare-only", action="store_true", help="prepare incidents for a live provider or later replay")
     args = p.parse_args()
     args.out.mkdir(parents=True)
     rows = []
     for name in CASES:
         folder = args.out / name
-        prepare(folder, name)
+        prepare(folder, name, record=args.provider == "replay")
         if not args.prepare_only:
-            rows.append(run(folder, name, args.image))
+            rows.append(run(folder, name, args.image, args.provider))
     if rows:
         write_json(args.out / "summary.json", rows)
         print(json.dumps(rows, indent=2))
