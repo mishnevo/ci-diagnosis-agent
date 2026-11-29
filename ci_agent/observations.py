@@ -98,7 +98,7 @@ def read_tests(report):
     return records
 
 
-def observe(project, output, *, status_sequence=()):
+def observe(project, output, *, status_sequence=(), timeout=45):
     project = project.resolve()
     output.mkdir(parents=True, exist_ok=True)
     contract = read_json(project / "contract.json")
@@ -116,13 +116,13 @@ def observe(project, output, *, status_sequence=()):
                "PYTEST_ADDOPTS": "", "PYTHONDONTWRITEBYTECODE": "1"}
         try:
             process = subprocess.run(command, cwd=project, env=env, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, text=True, timeout=45)
+                                     stderr=subprocess.STDOUT, text=True, timeout=timeout)
             exit_code, log = process.returncode, process.stdout
         except subprocess.TimeoutExpired as error:
             captured = error.stdout or b""
             if isinstance(captured, bytes):
                 captured = captured.decode("utf-8", "replace")
-            exit_code, log = 124, captured + "\nTest process timed out after 45 s.\n"
+            exit_code, log = 124, captured + f"\nTest process timed out after {timeout:g} s.\n"
         test_responses = requests.copy()
         test_statuses = statuses.copy()
         expected_probe = probe(live_host, port)

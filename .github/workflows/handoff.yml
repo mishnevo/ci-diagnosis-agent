@@ -1,0 +1,80 @@
+name: Investigate artifact transfer
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.slot }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        slot: [a, b, c]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and stage the resource JAR
+        env:
+          SLOT: ${{ matrix.slot }}
+        run: |
+          python3 -m experiments.transfer_cases prepare "$SLOT" "$RUNNER_TEMP/project"
+          python3 examples/transfer/pipeline.py produce --project "$RUNNER_TEMP/project" --work "$RUNNER_TEMP/handoff"
+          python3 examples/transfer/pipeline.py publish --project "$RUNNER_TEMP/project" --work "$RUNNER_TEMP/handoff"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: handoff-${{ matrix.slot }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/handoff/published/
+          if-no-files-found: error
+
+  consume:
+    name: Consume ${{ matrix.slot }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        slot: [a, b, c]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: handoff-${{ matrix.slot }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/handoff/received
+      - name: Reproduce the missing JAR in the consumer
+        env:
+          SLOT: ${{ matrix.slot }}
+        run: |
+          python3 -m experiments.transfer_cases prepare "$SLOT" "$RUNNER_TEMP/project"
+          result=0
+          python3 examples/transfer/pipeline.py consume --project "$RUNNER_TEMP/project" --work "$RUNNER_TEMP/handoff" || result=$?
+          test "$result" -eq 1
+
+  investigate:
+    name: Diagnose and verify three handoffs
+    needs: consume
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read job logs and artifact ZIPs from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m experiments.transfer_cases audit results/handoff
+      - name: Preserve observations and decisions
+        if: ${{ !cancelled() && hashFiles('results/handoff/**') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: investigation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/handoff/
+          if-no-files-found: error

@@ -36,10 +36,10 @@ def fresh_copy(profile, project, destination):
         shutil.copyfile(path, dst)
 
 
-def collect(profile, project, out, statuses):
+def collect(profile, project, out, statuses, *, timeout=45):
     out.mkdir(parents=True)
     before = hashes(profile, project)
-    evidence = (observe_python(project, out, status_sequence=statuses) if profile == "python-limit"
+    evidence = (observe_python(project, out, status_sequence=statuses, timeout=timeout) if profile == "python-limit"
                 else maven.observe(project, out))
     evidence["input_before"] = before
     evidence["input_after"] = hashes(profile, project)
