@@ -1,0 +1,240 @@
+"""Run a paired development comparison. Only --provider chat-completions may contact a model."""
+import argparse
+import hashlib
+import subprocess
+import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from time import perf_counter
+from urllib.parse import urlsplit
+
+from ci_agent.adviser import Adviser, ChatCompletions, COMPARISON_OUTPUT_LIMIT, LOCATION_PROMPT, PROMPTS, RESPONSE_PROMPT
+from ci_agent.incident_graph import IncidentGraph
+from ci_agent.investigation import Budget
+from ci_agent.observations import read_json, write_json
+from ci_agent.open_investigation import investigate
+from ci_agent.open_sources import Evidence, Revision
+from ci_agent.open_verify import Contract, Verifier
+
+from . import check_trace, compare_baselines, compare_cases
+from .compare_calibration import apply_costs, calibrate
+from .compare_cases import digest, input_digest
+from .compare_cost import accounting, validate_tariff
+from .compare_replay import ScriptedReplay
+from .compare_summary import OUTCOMES, write_summary
+from .open_transfer import _git
+
+MODES = ("A", "B", "C", "D", "D-fixed", "D-no-graph", "D-no-memory", "D-no-precheck")
+LIMITS = dict(seconds=180, reserve_seconds=3, max_tokens=180000, max_reruns=2, max_retries=0,
+              max_model_calls=16, max_api_calls=30, max_probes=14)
+
+
+class _SharedBaseline(Verifier):
+    def run(self, patch, budget, **kwargs):
+        if patch is None:
+            # check_logs consumes the full output, so each caller needs its own copy.
+            return read_json(self.recording)
+        return super().run(patch, budget, **kwargs)
+
+
+def _proposal(report, sha):
+    if "proposal" in report:
+        return report["proposal"]
+    finding = report.get("diagnosis") or {}
+    proposal = {"sha": sha, "location": finding.get("location"), "cause": finding.get("cause")}
+    if report["status"] in ("verified_repair", "recommendation"):
+        proposal["patch"] = report["attempts"][-1]["patch"]
+    elif report["status"] == "proposed":
+        proposal["patch"] = report["unverified_proposal"]
+    elif report["status"] == "needs_clarification":
+        proposal["question"] = report["question"]
+    return proposal
+
+
+def _attempt(folder, work, case, mode, transport, calibration):
+    """The strategy sees the public input and one transport, never an evaluator or answer key."""
+    if input_digest(folder) != case["inputs_sha256"]:
+        raise ValueError("The frozen incident inputs changed")
+    _git(work, "clone", "--quiet", "--no-hardlinks", "--", str(folder.resolve() / "project"), "project")
+    revision = Revision(work / "project")
+    start = read_json(folder / "start.json")
+    if (revision.git("status", "--porcelain") or revision.sha != case["sha"]
+            or revision.sha != start["sha"] or digest(start) != case["start_sha256"]):
+        raise ValueError("Unexpected incident revision or start packet")
+    source = Evidence(sorted((folder / "logs").iterdir()))
+    if mode == "A":
+        return compare_baselines.rules(revision, source, start, Budget(**LIMITS))
+    adviser = Adviser(transport)
+    if mode == "B":
+        return compare_baselines.oneshot(revision, start, adviser, Budget(**LIMITS))
+    graph = IncidentGraph(read_json(folder / "graph.json"), revision, source)
+    try:
+        apply_costs(graph, calibration)
+    except ValueError as exc:
+        return {"status": "calibration_unavailable", "reason": str(exc)}
+    verifier = _SharedBaseline(revision, Contract(folder / "contract.json"), work / "snapshot", case["image"])
+    verifier.recording = folder / "baseline.json"
+    policy = {"C": "model", "D-fixed": "fixed"}.get(mode, "adaptive")
+    report = investigate(revision, source, adviser, Budget(**LIMITS), verifier, start["symptom"],
+                         policy=policy, graph=graph, comparison=start,
+                         ablation=mode.removeprefix("D-no-") if mode.startswith("D-no-") else None)
+    if mode.startswith("D"):
+        report["replayed_probes"] = check_trace.check(report)
+    return report
+
+
+def _version():
+    root = Path(__file__).resolve().parents[1]
+    files = sorted(p for directory in ("ci_agent", "experiments") for p in (root / directory).glob("*.py"))
+    fingerprint = digest({p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
+    try:
+        version = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        modified = bool(subprocess.check_output(["git", "status", "--porcelain", "--", "ci_agent", "experiments"],
+                                                cwd=root))
+    except (OSError, subprocess.SubprocessError):
+        version, modified = None, None
+    return {"commit": version, "modified": modified, "modules_sha256": fingerprint}
+
+
+def _settings(args, live, calibration):
+    tariff = validate_tariff(read_json(args.tariff)) if args.tariff else None
+    model = live.model if live else "replay" if args.provider == "replay" else None
+    if tariff and tariff["model"] != model:
+        raise ValueError("Tariff model does not match the selected model")
+    return {"version": 1, "series": "development", "code": _version(), "provider": args.provider,
+            "model": model, "provider_host": urlsplit(live.url).hostname if live else None,
+            "parameters": {"format": "json_object", "thinking": "disabled" if live and live.deepseek else "default",
+                           "temperature": "provider_default", "max_output_tokens": COMPARISON_OUTPUT_LIMIT},
+            "limits": LIMITS, "prompts_sha256": digest([PROMPTS, RESPONSE_PROMPT, LOCATION_PROMPT]),
+            "modes": args.modes, "repeats": args.repeats, "tariff": tariff,
+            "calibration_sha256": digest(calibration)}
+
+
+def _collect(out, case, mode, repeat, settings, live, turns, calibration):
+    provider = "rules" if mode == "A" else settings["provider"]
+    model = None if mode == "A" else settings["model"]
+    folder = out / "inputs" / case["case"]
+    path = Path("runs") / case["case"] / mode / f"{repeat:03}.json"
+    try:
+        if case.get("unavailable"):
+            report = {"status": "input_unavailable", "reason": case["unavailable"]}
+        elif provider == "chat-completions" and live is None:
+            report = {"status": "provider_unavailable", "reason": "Missing or invalid model configuration"}
+        else:
+            transport = ScriptedReplay(turns[mode[0]]) if provider == "replay" else live
+            with tempfile.TemporaryDirectory(prefix="ci-comparison-") as work:
+                report = _attempt(folder, Path(work), case, mode, transport, calibration)
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        # Keep the entire matrix, fail the CLI afterwards. Never print an API response.
+        report = {"status": "execution_error", "reason": type(exc).__name__}
+    status = report["status"]
+    supported = status not in {"unsupported", "input_unavailable", "provider_unavailable", "execution_error",
+                               "calibration_unavailable"}
+    plans = [plan["hypotheses"] for plan in report.get("plans", [])]
+    usage = report.get("usage", {})
+    row = {"case": case["case"], "family": case["family"], "mode": mode, "repeat": repeat, "sha": case["sha"],
+           "start_sha256": case["start_sha256"], "settings_sha256": digest(settings),
+           "plans_sha256": digest(plans) if plans else None,
+           "code_commit": settings["code"]["commit"], "provider": provider, "model": model,
+           "supported": supported, "status": status, "reason": report.get("reason") or status,
+           **{k: usage.get(k) for k in ("elapsed_seconds", "probes", "model_calls", "api_calls",
+                                        "verification_runs", "charged_tokens")},
+           **accounting(report.get("events", []), model, settings["tariff"]), "report": path.as_posix()}
+    (out / path).parent.mkdir(parents=True, exist_ok=True)
+    write_json(out / path, {"run": row, "investigation": report, "proposal": _proposal(report, case["sha"])})
+    return row
+
+
+def _score(task):
+    # This process is started only after all strategies have finished.
+    from .compare_evaluator import answer_key, evaluate
+
+    out, row, case = task
+    path = out / row["report"]
+    raw = read_json(path)
+    started = perf_counter()
+    if not row["supported"]:
+        grade = {"status": "not_applicable", "available": False}
+    else:
+        folder = out / "inputs" / row["case"]
+        try:
+            if input_digest(folder) != case["inputs_sha256"]:
+                raise ValueError("Frozen inputs changed before assessment")
+            grade = evaluate(folder, answer_key(row["case"], case["sha"]), raw["proposal"], image=case["image"])
+        except (ValueError, OSError) as exc:
+            grade = {"status": "evaluation_unavailable", "available": False, "reason": type(exc).__name__}
+    row.update(evaluation_status=grade["status"], evaluation_seconds=round(perf_counter() - started, 4))
+    row.update({name: grade.get(name) if grade["available"] or name == "localized" else None for name in OUTCOMES})
+    write_json(path, {**raw, "run": row, "evaluation": grade})
+    return row
+
+
+def run(args):
+    out = args.out.resolve()
+    out.mkdir(parents=True)
+    live = None
+    if args.provider == "chat-completions" and set(args.modes) != {"A"}:
+        try:
+            live = ChatCompletions.configured()
+        except ValueError:
+            pass  # Persist explicit provider_unavailable rows even when no model is configured.
+    cases, turns, development = {}, {}, []
+    # Only slot c has two copies for timing a real byte comparison.
+    ids = list(args.cases)
+    if not args.calibration and {"01", "02"}.intersection(ids) and "03" not in ids:
+        ids.append("03")
+    for key in ids:
+        folder = out / "inputs" / key
+        try:
+            cases[key], turns[key] = compare_cases.prepare(folder, key, replay=args.provider == "replay", image=args.image)
+            development.append(folder)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            cases[key] = {"case": key, "family": compare_cases.CASES[key][0], "sha": None,
+                          "start_sha256": None, "unavailable": str(exc)[:300]}
+            turns[key] = {}
+    calibration = (read_json(args.calibration) if args.calibration else
+                   calibrate(development, args.samples, allow_partial=True) if development else {})
+    settings = _settings(args, live, calibration)
+    write_json(out / "calibration.json", calibration)
+    write_json(out / "manifest.json", {"settings": settings, "settings_sha256": digest(settings),
+                                       "cases": [cases[k] for k in args.cases]})
+    tasks = []
+    for repeat in range(1, args.repeats + 1):
+        for key in args.cases:
+            for mode in args.modes:
+                row = _collect(out, cases[key], mode, repeat, settings, live, turns[key], calibration)
+                tasks.append((out, row, cases[key]))
+                print(key, mode, repeat, row["status"], flush=True)
+    with ProcessPoolExecutor(max_workers=2) as pool:
+        rows = list(pool.map(_score, tasks))
+    summary = write_summary(out, rows)
+    print(f'{summary["runs"]} runs on {summary["cases"]} development cases. See {out / "summary.md"}')
+    return int(any(row["status"] in {"execution_error", "input_unavailable", "provider_unavailable", "provider_error",
+                                     "verification_unavailable", "not_reproduced", "calibration_unavailable"}
+                   or row["evaluation_status"] in {"evaluation_unavailable", "not_reproduced"} for row in rows))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="new directory for the series")
+    parser.add_argument("--image", help="local verification image, otherwise Bubblewrap")
+    parser.add_argument("--cases", nargs="+", choices=compare_cases.CASES, default=list(compare_cases.CASES))
+    parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--provider", choices=("replay", "chat-completions"), default="replay")
+    parser.add_argument("--tariff", type=Path, help="frozen USD tariff JSON for this model")
+    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--calibration", type=Path, help="reuse a frozen calibration JSON")
+    args = parser.parse_args(argv)
+    if min(args.repeats, args.samples) < 1:
+        parser.error("Use positive repeat and sample counts")
+    if any(len(set(keys)) != len(keys) for keys in (args.cases, args.modes)):
+        parser.error("Do not duplicate cases or modes. Use --repeats for additional trials")
+    try:
+        return run(args)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

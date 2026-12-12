@@ -4,7 +4,7 @@ import json
 
 from . import action_policy
 from .edit_scope import UnsupportedEdit
-from .graph_investigation import diagnose
+from .graph_investigation import diagnose, observe_fact
 from .graph_sources import FactReader
 from .investigation import Unavailable
 from .open_sources import clean, excerpt, observe
@@ -61,7 +61,8 @@ def supported(reply, observations, *, limit=12):
         if not any(ch.isalnum() for ch in quote) or quote not in obs["text"]:
             raise ValueError(f"Quote is absent from {ref['id']}. Cite its displayed line number instead.")
         citations.append({"id": ref["id"], "quote": quote})
-    if not any(observations[row["id"]]["tool"] in {"log", "file", "artifact", "changes"} for row in citations):
+    if not any(observations[row["id"]]["tool"] in {"log", "file", "artifact", "changes", "junit", "fact"}
+               for row in citations):
         raise ValueError("A file listing alone cannot support a diagnosis")
     return {"cause": cause, "evidence": citations}
 
@@ -84,9 +85,14 @@ def _findings(versions, result):
     return findings
 
 
-def investigate(revision, source, adviser, budget, verifier=None, symptom="", *, policy="model", graph=None):
-    if policy not in ("model", "adaptive", "fixed") or (policy == "model") != (graph is None):
+def investigate(revision, source, adviser, budget, verifier=None, symptom="", *, policy="model", graph=None,
+                comparison=None, ablation=None):
+    if (policy not in ("model", "adaptive", "fixed") or (policy != "model" and graph is None)
+            or (policy == "model" and graph is not None and comparison is None)):
         raise ValueError("Choose model without a graph, or adaptive/fixed with a graph")
+    if ablation is not None and (comparison is None or policy != "adaptive"
+                                 or ablation not in ("graph", "memory", "precheck")):
+        raise ValueError("An ablation requires a controlled adaptive comparison")
     observations, events, history, attempts, logs = {}, [], [], [], {}
     seen_queries, seen_patches = {}, set()
     marker_only = verifier is not None and getattr(verifier.contract, "recommendation_only", False)
@@ -101,9 +107,20 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
     if response:
         result.update(actions=[], retries=[])
         context.update(response=action_policy.public(response), objective="respond")
+    if comparison is not None:
+        if (graph is None or comparison.get("sha") != revision.sha
+                or comparison.get("operations") != graph.operations):
+            raise ValueError("Comparison packet must match the incident revision and operations")
+        context["comparison"] = comparison
+        result["ablation"] = ablation
+    planned = policy != "model"
     if graph is not None:
         graph = graph.bind(revision, source)
-        result.update(policy=policy, graph=graph.snapshot(), plans=[], trace=[])
+        if ablation == "graph":
+            # Keep the flat operation catalogue, costs and budget identical.
+            graph.order, graph.transfers = [], []
+        if planned:
+            result.update(policy=policy, graph=graph.snapshot(), plans=[], trace=[])
 
     def finish(status, reason=""):
         if status == "diagnosis_only" and marker_only and not response:
@@ -141,6 +158,7 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
 
     if graph is not None:
         reader = FactReader(revision, source, graph.sources, logs)
+    if planned:
         versions, status, reason = diagnose(graph, reader, adviser, budget, result)
         if not versions:
             return finish(status, reason)
@@ -171,13 +189,13 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
             history.append({"feedback": event["feedback"]})
             continue
         if event["status"] != "received":
-            if graph is not None and event["status"] == "budget_exceeded":
+            if planned and event["status"] == "budget_exceeded":
                 return finish("budget_exhausted", "Token budget exceeded during repair")
             return finish(event["status"], "No usable provider response")
         kind = reply.get("kind")
         try:
             if kind == "stop":
-                if graph is not None:
+                if planned:
                     return finish("diagnosis_only", phrase(reply.get("reason"), "reason"))
                 return finish("insufficient_evidence", phrase(reply.get("reason"), "reason"))
             if kind == "inspect":
@@ -195,6 +213,13 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                     return finish("budget_exhausted", "Observation limit reached")
                 budget.probes += 1
                 seen_queries[signature] = "unavailable"
+                if comparison is not None and tool == "fact":
+                    if set(args) != {"key"} or not isinstance(args["key"], str) or args["key"] not in graph.operations:
+                        raise ValueError("Choose a key from incident.comparison.operations")
+                    _, ref = observe_fact(graph, reader, args["key"], result, diagnostic=False)
+                    seen_queries[signature] = event["observation"] = ref
+                    history.append({**action, "id": ref, "text": observations[ref]["text"]})
+                    continue
                 data = _read_tool(revision, source, logs, tool, args)
                 key = f"E{len(observations)+1}"
                 observations[key] = {**action, "text": data}
@@ -203,9 +228,13 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 continue
             if kind not in ("diagnose", "propose") and not (response and kind in ("retry", "clarify")):
                 raise ValueError("Choose a supported action for the current objective")
-            finding = supported(reply, observations, limit=24 if graph is not None else 12)
+            finding = supported(reply, observations, limit=24 if planned or comparison is not None else 12)
+            if comparison is not None and not planned:
+                if reply.get("location") not in comparison["locations"]:
+                    raise ValueError("Include an exact location from incident.comparison.locations")
+                finding["location"] = reply["location"]
             cited = finding
-            if graph is not None and not budget.retries:
+            if planned and not budget.retries:
                 required = {ref["id"] for ref in result["diagnosis"]["evidence"]}
                 if not required <= {ref["id"] for ref in finding["evidence"]}:
                     raise ValueError("Cite every required observation in incident.confirmed.evidence")
@@ -274,6 +303,10 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 raise ValueError("This exact candidate was already attempted")
             if budget.reruns >= budget.max_reruns or not budget.remaining():
                 return finish("budget_exhausted", "Verification budget exhausted")
+            if ablation == "precheck":
+                # This candidate remains untrusted. Only the external scorer may test it.
+                result["unverified_proposal"] = patch
+                return finish("proposed", "Independent assessment only, internal verification disabled")
             attempt = {"patch": patch, "sha256": digest, "diagnosis": finding}
             attempts.append(attempt)
             seen_patches.add(digest)

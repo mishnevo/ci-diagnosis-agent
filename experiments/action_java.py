@@ -43,7 +43,7 @@ if __name__ == "__main__":
 '''
 
 
-def prepare(folder: Path):
+def prepare(folder: Path, *, record=True):
     project = folder / "project"
     (project / "src").mkdir(parents=True)
     (project / "tests").mkdir()
@@ -67,6 +67,8 @@ def prepare(folder: Path):
                     "success": "PASS Java 21 bytecode", "failure": failure,
                     "junit": {"path": "report.xml", "tests": ["BuildTest#test_compile"]}}],
     })
+    if not record:
+        return
     original = (project / "ci.json").read_text().splitlines(True)
 
     def propose(release):

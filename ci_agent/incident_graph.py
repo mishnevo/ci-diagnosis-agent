@@ -4,6 +4,7 @@ import math
 import re
 from graphlib import CycleError, TopologicalSorter
 
+from .check_evidence import validate_evidence
 from .open_sources import clean, relative
 from .selection import Probe
 
@@ -42,15 +43,22 @@ def _source(spec, remote, evidence):
         if not path.endswith((".json", ".toml")):
             raise ValueError("Only JSON and TOML settings are supported")
         return kind, path
-    if kind not in ("log", "artifact"):
+    if kind not in ("log", "artifact", "junit"):
         raise ValueError("Unknown evidence type")
     name = _label(spec.get("name"))
-    permitted = {"kind", "name", "seconds", "sha256", "items"}
+    permitted = {"kind", "name", "seconds", "sha256"}
+    if kind == "junit":
+        if remote or "/" in name:
+            raise ValueError("Expected a locally attached JUnit report name")
+        permitted.add("tests")
+        validate_evidence({"junit": {"path": name, "tests": spec.get("tests")}})
+    else:
+        permitted.add("items")
     if kind == "log":
         permitted.add("stage")
         _label(spec.get("stage"))
     if set(spec) - permitted or not isinstance(spec.get("items", []), list):
-        raise ValueError("Invalid inventory source")
+        raise ValueError("Invalid inventory or test report source")
     internal = kind == "log" and name.startswith("@original/")
     if name.startswith("@") and not internal:
         raise ValueError("Candidate logs cannot serve as evidence of the original incident")
@@ -58,7 +66,7 @@ def _source(spec, remote, evidence):
         raise ValueError("Use a job or artifact ID from this attempt")
     if "sha256" in spec or not (remote or internal):
         if not re.fullmatch("[0-9a-f]{64}", _label(spec.get("sha256"))):
-            raise ValueError("Local logs and archives require a SHA-256 digest")
+            raise ValueError("Local logs, reports and archives require a SHA-256 digest")
     return kind, name, spec.get("stage")
 
 
@@ -75,7 +83,7 @@ def _edges(rows, width, sources):
 
 
 class IncidentGraph:
-    """Sources identify jobs, inventories or settings, never pre-labelled causes."""
+    """Sources identify jobs, inventories, test reports or settings, never pre-labelled causes."""
 
     def __init__(self, spec, revision, evidence):
         if (not isinstance(spec, dict) or set(spec) != {"version", "scope", "sources", "order", "transfers"}
@@ -91,9 +99,9 @@ class IncidentGraph:
                 raise ValueError("Use simple source IDs without colon separators")
             binding = _source(src, remote, evidence)
             if binding in bindings:
-                raise ValueError("Each inventory or settings file must have a unique ID")
+                raise ValueError("Each incident source must have a unique ID")
             bindings.add(binding)
-            if src["kind"] != "file":
+            if src["kind"] in ("log", "artifact"):
                 items[label] = {relative(_label(value)) for value in src.get("items", [])}
 
         self.order = list(_edges(spec["order"], 2, self.sources))
@@ -121,6 +129,9 @@ class IncidentGraph:
             if label in items:
                 for item in sorted(items[label]):
                     self._add(f"contains:{label}:{item}", seconds, op="contains", source=label, item=item)
+            elif source["kind"] == "junit":
+                for test in sorted(source["tests"]):
+                    self._add(f"passed:{label}:{_label(test, 512)}", seconds, op="passed", source=label, item=test)
             else:
                 for path, target in sorted(source["settings"].items()):
                     self._add(f"equals:{label}:{_label(path)}", seconds, op="equals", source=label,
@@ -130,7 +141,7 @@ class IncidentGraph:
             self._add(f"same_bytes:{parent}:{child}:{item}", seconds, op="same_bytes",
                       source=parent, other=child, item=item)
         if not self.operations:
-            raise ValueError("Graph contains no observable items or settings")
+            raise ValueError("Graph contains no observable items, tests or settings")
         self.probes = tuple(Probe(k, seconds) for k, seconds in self.costs.items())
         self.origin = "github" if remote else "local"
 
@@ -146,10 +157,14 @@ class IncidentGraph:
                 "probe_order": list(self.operations), "costs": self.costs}
 
     def bind(self, revision, evidence):
-        """Start with declarations alone, even if a caller reuses a graph across policies."""
-        return IncidentGraph({"version": 1, "scope": self.scope, "sources": self.sources,
-                              "order": self.order, "transfers": [
-                                  [e["from"], e["to"], e["item"]] for e in self.transfers]}, revision, evidence)
+        """Reset observations between policies while retaining the calibrated probe costs."""
+        graph = IncidentGraph({"version": 1, "scope": self.scope, "sources": self.sources,
+                               "order": self.order, "transfers": [
+                                   [e["from"], e["to"], e["item"]] for e in self.transfers]}, revision, evidence)
+        if list(graph.operations.items()) != list(self.operations.items()):
+            raise ValueError("Incident operations changed after binding")
+        graph.costs, graph.probes = self.costs.copy(), self.probes
+        return graph
 
     def update(self, facts, references):
         """Execution order is never proof of delivery. Equal inventories alone do not prove equal bytes."""

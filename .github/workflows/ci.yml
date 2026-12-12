@@ -100,7 +100,7 @@ jobs:
     name: Open investigation without a model key
     needs: pilot
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
       actions: read
@@ -126,6 +126,32 @@ jobs:
           python -m experiments.open_pilot --out results/open "${options[@]}"
           python -m experiments.verification_pilot --out results/open/verification "${options[@]}"
           python -m experiments.action_pilot --out results/open/responses "${options[@]}"
+          python -m experiments.compare --out results/comparison "${options[@]}"
+      - name: Check paired Replay results and publish the comparison
+        run: |
+          cat results/comparison/summary.md >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import json, pathlib
+          summary = json.loads(pathlib.Path("results/comparison/summary.json").read_text())
+          assert summary["runs"] == 56 and summary["cases"] == 7
+          assert summary["pairs"]["D/D-fixed"]["matching_plans"]["paired_runs"] == 7
+          for mode, group in summary["modes"].items():
+              expected = {"A": 3, "B": 6, "D-no-precheck": 6}.get(mode, 7)
+              assert group["metrics"]["passed"]["successful_runs"] == expected, mode
+          PY
+      - name: Preserve the comparison and individual decisions
+        if: ${{ !cancelled() && hashFiles('results/comparison/manifest.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            results/comparison/*.json
+            results/comparison/results.csv
+            results/comparison/summary.md
+            results/comparison/inputs/*/start.json
+            results/comparison/inputs/*/graph.json
+            results/comparison/runs/
+          if-no-files-found: error
       - name: Read the completed job and archive for this exact Actions attempt
         env:
           GH_TOKEN: ${{ github.token }}

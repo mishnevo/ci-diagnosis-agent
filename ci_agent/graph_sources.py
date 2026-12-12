@@ -8,6 +8,7 @@ import stat
 import subprocess
 import tomllib
 import zlib
+from xml.etree import ElementTree
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from .investigation import Unavailable
@@ -133,6 +134,8 @@ class FactReader:
     def _parse(self, spec):
         kind = spec["kind"]
         name = spec["path" if kind == "file" else "name"]
+        if kind == "junit" and ("sha256" not in spec or name.startswith("@")):
+            raise _Unknown("Expected a pinned local JUnit report")
         data = _cached(self._data, (kind, name), lambda: self._fetch(kind, name))
         if kind != "file" and "sha256" in spec and hashlib.sha256(data).hexdigest() != spec["sha256"]:
             raise _Unknown("Source SHA-256 mismatch")
@@ -141,12 +144,16 @@ class FactReader:
                 return _inventory(data, spec["stage"])
             if kind == "artifact":
                 return _archive(data)
+            if kind == "junit":
+                from .check_evidence import _parse_report
+                results, _ = _parse_report(data)
+                return results
             if name.endswith(".json"):
                 return _json(data.decode("utf-8-sig"))
             if name.endswith(".toml"):
                 return tomllib.loads(data.decode("utf-8"))
             raise _Unknown("Expected JSON or TOML configuration")
-        except (ValueError, RuntimeError, BadZipFile, OSError, EOFError, zlib.error) as exc:
+        except (ValueError, RuntimeError, BadZipFile, OSError, EOFError, zlib.error, ElementTree.ParseError) as exc:
             raise _Unknown(f"Invalid or incomplete {kind} data") from exc
 
     def _source(self, alias, kinds):
@@ -171,6 +178,14 @@ class FactReader:
             elif op == "contains":
                 match = relative(item) in self._source(alias, ("log", "artifact"))
                 detail = "Present in complete inventory" if match else "Absent from complete inventory"
+            elif op == "passed":
+                if item not in self.sources[alias]["tests"]:
+                    raise _Unknown("Undeclared JUnit test")
+                result = self._source(alias, ("junit",)).get(item)
+                if result not in ("passed", "failure", "error"):
+                    raise _Unknown("JUnit test missing or skipped")
+                match = result == "passed"
+                detail = "JUnit test passed" if match else "JUnit test reported a failure or error"
             elif op == "same_bytes":
                 relative(item)
                 other = operation["other"]

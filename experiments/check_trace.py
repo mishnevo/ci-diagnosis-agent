@@ -9,10 +9,12 @@ from ci_agent.open_plan import Explanation
 from ci_agent.selection import Fact, Probe, compare, select
 
 
-def _plans(plans, operations):
+def _plans(plans, operations, forget=False):
     history = []
     previous = []
     for index, plan in enumerate(plans):
+        if forget:
+            previous = []
         versions = [Explanation(**row) for row in plan["hypotheses"]]
         if versions[:len(previous)] != previous or len({h.key for h in versions}) != len(versions):
             raise ValueError(f"Plan {index}: hypotheses must be appended with unique keys")
@@ -39,7 +41,8 @@ def _replay(report):
     if len(order) != len(operations) or set(order) != set(operations):
         raise ValueError("Invalid probe registry order")
     probes = [Probe(key, costs[key]) for key in order]
-    plans = _plans(report["plans"], operations)
+    forget = report.get("ablation") == "memory"
+    plans = _plans(report["plans"], operations, forget)
     # Repair tools may also contribute observations outside the diagnostic trace.
     observations = {k: v for k, v in report["observations"].items() if "probe" in v}
     facts = {}
@@ -48,8 +51,10 @@ def _replay(report):
         index = step["plan"]
         if type(index) is not int or not previous <= index < len(plans):
             raise ValueError(f"Step {number}: invalid plan index")
-        if index != previous and report["plans"][index].get("after_probes", len(facts)) != len(facts):
+        if index != previous and report["plans"][index].get("after_probes", number - 1) != number - 1:
             raise ValueError(f"Step {number}: plan started with the wrong evidence")
+        if index != previous and forget:
+            facts.clear()
         previous = index
         seconds, count = step["remaining_seconds"], step["remaining_probes"]
         if type(count) is not int or type(seconds) not in (int, float) or not math.isfinite(seconds):
@@ -87,6 +92,8 @@ def _replay(report):
     if observations:
         raise ValueError("Diagnostic observations missing from trace")
     if plans:
+        if forget and previous != len(plans) - 1:
+            facts.clear()
         active, excluded = compare(plans[-1], facts)
         if "open" in report and (report["open"] != [h.key for h in active] or report["rejected"] != excluded):
             raise ValueError("Inconsistent final hypotheses")
@@ -96,6 +103,8 @@ def _replay(report):
 def check(report) -> int:
     """Return the number of replayed steps, raising ValueError on a mismatch."""
     try:
+        if "run" in report and "investigation" in report:
+            report = report["investigation"]
         return _replay(report)
     except (KeyError, TypeError, AttributeError, OverflowError) as exc:
         raise ValueError(f"Malformed investigation report: {exc}") from exc
