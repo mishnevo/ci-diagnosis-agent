@@ -14,8 +14,9 @@ import time
 import uuid
 from pathlib import Path
 
-from .check_evidence import collect_evidence, collect_failure, validate_evidence
-from .edit_scope import UnsupportedEdit, check_fields, validate_fields
+from . import action_policy
+from .check_evidence import changed_failure, collect_evidence, collect_failure, validate_evidence
+from .edit_scope import UnsupportedEdit, check_constraints, check_fields, validate_fields
 from .open_sources import MAX_TEXT, clean, relative
 
 
@@ -41,8 +42,11 @@ def _validate_control(check, protected):
 class Contract:
     def __init__(self, path):
         spec = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique)
-        if not isinstance(spec, dict) or set(spec) - {"target", "editable", "protected", "fields", "checks"}:
+        if not isinstance(spec, dict) or set(spec) - {"target", "editable", "protected", "fields", "checks", "response"}:
             raise ValueError("Invalid or unknown verification contract setting")
+        self.response = spec.get("response", {})
+        if "response" in spec:
+            action_policy.validate_response(self.response)
         self.editable = spec["editable"]
         self.protected = spec.get("protected", [])
         self.fields = spec.get("fields", {})
@@ -54,6 +58,8 @@ class Contract:
         if not self.editable or not isinstance(self.checks, list) or not 1 <= len(self.checks) <= 24:
             raise ValueError("Supply editable paths and 1–24 independent checks")
         validate_fields(self.fields)
+        if any(action_policy.is_application(self.response, p) for p in self.fields):
+            raise ValueError("A file cannot be both application code and automatic configuration")
         if any(not self.permits(path) for path in self.fields):
             raise ValueError("Field restrictions must refer to editable files")
         for c in self.checks:
@@ -114,7 +120,8 @@ def apply_patch(directory, patch, contract, revision, *, changes=None):
             changed = check_fields(path, before, after, contract.fields)
             if changes is not None:
                 changes[path] = changed
-        elif contract.fields or path.lower().endswith((".json", ".toml", ".yaml", ".yml", ".xml")):
+        elif ((contract.fields and not action_policy.is_application(contract.response, path))
+              or path.lower().endswith((".json", ".toml", ".yaml", ".yml", ".xml"))):
             raise UnsupportedEdit("A verified configuration edit needs explicit JSON or TOML field selectors")
     return paths
 
@@ -229,7 +236,7 @@ def _combine(states):
 def _conditions(contract, checks):
     """Derive applicability from the operator's declarations, including checks not reached."""
     states = {"P": [], "J": [], "A": [], "K": []}
-    if contract.protected or contract.fields:
+    if contract.protected or contract.fields or contract.response.get("constraints"):
         # apply_patch has checked scope, protected inputs are mounted read-only.
         states["K"].append("passed")
     for i, spec in enumerate(contract.checks):
@@ -300,17 +307,35 @@ class Verifier:
             return {"state": "failed", "detail": "Control run did not reproduce the required failure"}
         return collect_failure(workspace, check["junit"], defect["test"], defect["failure"])
 
-    def run(self, patch, budget):
+    def retry(self, budget):
+        """Repeat the same checks from the same Git snapshot, with no candidate changes."""
+        return self._verify(None, budget, repeat=True)
+
+    def run(self, patch, budget, *, source_lines=None):
+        return self._verify(patch, budget, repeat=False, source_lines=source_lines)
+
+    def _verify(self, patch, budget, *, repeat, source_lines=None):
         with tempfile.TemporaryDirectory(prefix="ci-open-check-") as tmp:
             root = Path(tmp)
             candidate = root / "candidate"
             shutil.copytree(self.baseline, candidate)
             changed, fields = [], {}
+            report = {"checks": [], "passed": False}
             if patch is not None:
                 if self.contract.recommendation_only:
                     raise UnsupportedEdit("A success marker alone cannot verify a repair")
                 changed = apply_patch(candidate, patch, self.contract, self.revision, changes=fields)
-            checks = []
+                if self.contract.response:
+                    action, reason = action_policy.change_action(self.contract, changed)
+                    report.update(action=action, reason=reason)
+                    if action == "recommend":
+                        path = changed[0]
+                        report["location"] = action_policy.location(
+                            path, self.revision.file(path), (candidate / path).read_bytes(), source_lines or {})
+            if patch is not None or repeat:
+                check_constraints(candidate, self.contract.response.get("constraints", []))
+            report.update(changed=changed, fields=fields)
+            checks = report["checks"]
             for i, check in enumerate(self.contract.checks):
                 # Every check starts with the same clean inputs, including after a destructive build.
                 workspace = root / f"check-{i}"
@@ -319,13 +344,15 @@ class Verifier:
                 checks.append(row)
                 if row["state"] == "unavailable":
                     break
-                if (patch is None and check["name"] == self.contract.target and "junit" in check
+                if (patch is None and not repeat and check["name"] == self.contract.target and "junit" in check
                         and row["state"] == "failed" and row.get("matches_failure")):
                     row["reproduction"] = collect_failure(workspace, check["junit"], None, check["failure"])
                 else:
                     row["evidence"] = collect_evidence(workspace, check)
-            report = {"changed": changed, "fields": fields, "checks": checks, "passed": False}
-            if patch is None:
+                    if (repeat and check["name"] == self.contract.target and "junit" in check
+                            and row["state"] == "failed" and not row["matches_failure"]):
+                        row["new_failure"] = changed_failure(workspace, check, row.get("_full_output", ""))
+            if patch is None and not repeat:
                 return report
             preliminary = _conditions(self.contract, checks)
             if all(preliminary[k] in {"passed", "not_applicable"} for k in ("P", "J", "A")):

@@ -37,11 +37,13 @@ def add_arguments(commands):
     p.add_argument("--max-probes", type=int, default=14)
     p.add_argument("--max-api-calls", type=int, default=30)
     p.add_argument("--max-reruns", type=int, default=2, help="candidate attempts, in addition to the original")
+    p.add_argument("--max-retries", type=int, choices=(0, 1), default=1,
+                   help="retry limit for the unchanged revision, subject to project permission and evidence")
     p.add_argument("--seconds", type=float, default=240)
     p.add_argument("--out", type=Path, help="new directory for the report and verified diff")
 
 
-def execute(args):
+def execute(args, *, verifier_type=Verifier):
     if (args.graph is None) != (args.policy == "model"):
         raise ValueError("--graph is required only with --policy adaptive or fixed")
     if bool(args.repo) != (args.run is not None) or (args.attempt is not None and args.run is None):
@@ -54,7 +56,8 @@ def execute(args):
         raise ValueError("--image selects a verification toolchain and requires --contract")
     revision = Revision(args.project, args.revision, args.base)
     budget = Budget(seconds=args.seconds, max_model_calls=args.max_model_calls, max_tokens=args.max_tokens,
-                    max_api_calls=args.max_api_calls, max_probes=args.max_probes, max_reruns=args.max_reruns)
+                    max_api_calls=args.max_api_calls, max_probes=args.max_probes, max_reruns=args.max_reruns,
+                    max_retries=args.max_retries)
     provider = Replay(read_json(args.replay)) if args.replay else ChatCompletions.configured()
     contract = Contract(args.contract) if args.contract else None
     if args.out:
@@ -69,7 +72,7 @@ def execute(args):
                   if args.run is not None else Evidence(args.log, args.artifact))
         graph = IncidentGraph(read_json(args.graph), revision, source) if args.graph else None
         with tempfile.TemporaryDirectory(prefix="ci-open-original-") as tmp:
-            verifier = Verifier(revision, contract, Path(tmp), args.image) if contract else None
+            verifier = verifier_type(revision, contract, Path(tmp), args.image) if contract else None
             result = investigate(revision, source, Adviser(provider), budget, verifier, args.symptom,
                                  policy=args.policy, graph=graph)
     except Unavailable as e:
@@ -80,7 +83,7 @@ def execute(args):
             result["policy"] = args.policy
     result["provider"] = "replay" if args.replay else "chat-completions"
     result["limits"] = {k: getattr(budget, k) for k in ("max_model_calls", "max_tokens", "max_probes",
-                                                        "max_api_calls", "max_reruns", "seconds")}
+                                                        "max_api_calls", "max_reruns", "max_retries", "seconds")}
     if result["status"] == "verified_repair":
         (out / "verified.patch").write_text(result["attempts"][-1]["patch"], encoding="utf-8")
     write_json(out / "investigation.json", result)
@@ -88,5 +91,8 @@ def execute(args):
                "report": str((out / "investigation.json").resolve())}
     if result.get("compound"):
         summary["findings"] = result["findings"]
+    for key in ("recommendation", "question", "actions"):
+        if key in result:
+            summary[key] = result[key]
     print(json.dumps(summary, ensure_ascii=False))
-    return int(result["status"] not in {"verified_repair", "diagnosis_only"})
+    return int(result["status"] not in {"verified_repair", "diagnosis_only", "retry_succeeded", "recommendation"})

@@ -4,7 +4,9 @@ import math
 import tomllib
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
+from .check_evidence import _read
 from .open_sources import MAX_TEXT, relative
 
 
@@ -31,6 +33,42 @@ def validate_fields(fields):
             if tuple(keys) in seen:
                 raise ValueError("Duplicate editable field selector")
             seen.add(tuple(keys))
+
+
+def validate_constraints(constraints):
+    """Validate exact, typed project requirements independently of editable fields."""
+    if not isinstance(constraints, list) or len(constraints) > 256:
+        raise ValueError("Expected a list of up to 256 configuration constraints")
+    selectors = {}
+    for rule in constraints:
+        if (not isinstance(rule, dict) or set(rule) != {"path", "keys", "value"}
+                or type(rule["value"]) not in (int, str, bool)):
+            raise ValueError("Each constraint needs a path, keys and an integer, string or boolean value")
+        path = relative(rule["path"])
+        if not path.endswith((".json", ".toml")):
+            raise ValueError("Configuration constraints require JSON or TOML files")
+        selectors.setdefault(path, []).append(rule["keys"])
+    validate_fields(selectors)
+
+
+def check_constraints(root: Path, constraints):
+    """Check all requirements on the clean candidate, including files untouched by the patch."""
+    validate_constraints(constraints)
+    configs = {}
+    for index, rule in enumerate(constraints, 1):
+        path = rule["path"]
+        if path not in configs:
+            try:
+                configs[path] = _parse(path, _read(root, path, MAX_TEXT))
+            except (OSError, ValueError):
+                raise ValueError(f"Missing or invalid configuration for constraint {index}") from None
+        actual = configs[path]
+        for key in rule["keys"]:
+            if not isinstance(actual, dict) or key not in actual:
+                raise ValueError(f"Missing required configuration field for constraint {index}")
+            actual = actual[key]
+        if type(actual) is not type(rule["value"]) or actual != rule["value"]:
+            raise ValueError(f"Candidate violates project configuration constraint {index}")
 
 
 def _unique(pairs):

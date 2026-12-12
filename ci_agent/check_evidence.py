@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 from zipfile import BadZipFile
 
 from .graph_sources import _Unknown, _archive
-from .open_sources import MAX_BLOB, MAX_TEXT, relative
+from .open_sources import MAX_BLOB, MAX_TEXT, clean, relative
 
 
 def validate_evidence(check):
@@ -140,13 +140,37 @@ def _junit(workspace, junit, test=None, marker=None):
             if test is not None and (key != test or cases.get(key) != "failure"):
                 continue
             if any(marker in text for text in messages.get(key, ())):
-                return _result("passed", "Required test recorded the expected failure")
+                return {**_result("passed", "Required test recorded the expected failure"), "test": key}
         return _result("failed", "Required test did not report the expected failure")
     if not set(junit["tests"]) <= cases.keys():
         return _result("failed", "Required test absent from JUnit report")
     if any(cases[t] != "passed" for t in junit["tests"]) or {"error", "failure"}.intersection(cases.values()):
         return _result("failed", "Required test skipped or JUnit report contains an error or failure")
     return _result("passed", "All required tests executed and passed")
+
+
+def changed_failure(workspace, check, console):
+    """Only a concrete new assertion in the retry report and console opens a second diagnosis."""
+    try:
+        cases, messages = _report(workspace, check["junit"])
+    except (OSError, ValueError, ElementTree.ParseError):
+        return _result("unknown", "Retry test report unavailable or incomplete")
+    if any(check["failure"] in text for pair in messages.values() for text in pair):
+        return _result("failed", "The original error is still present in the retry report")
+    for key in check["junit"]["tests"]:
+        if cases.get(key) != "failure":
+            continue
+        message, trace = messages[key]
+        # A Python assertion usually ends with 'AssertionError: <message>'.
+        for value in (message, trace):
+            if not value.strip():
+                continue
+            signature = clean(value.strip().splitlines()[-1].removeprefix("AssertionError: ").strip())
+            if (signature and len(signature) <= 480 and "[redacted]" not in signature
+                    and any(signature in line for line in console.splitlines())):
+                return {**_result("passed", "New assertion corroborated by the retry log"),
+                        "test": key, "signature": signature}
+    return _result("unknown", "No distinct failed assertion corroborated by retry log and JUnit")
 
 
 def _artifact(workspace, artifact):

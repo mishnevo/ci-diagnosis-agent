@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from . import action_policy
 from .edit_scope import UnsupportedEdit
 from .graph_investigation import diagnose
 from .graph_sources import FactReader
@@ -89,20 +90,28 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
     observations, events, history, attempts, logs = {}, [], [], [], {}
     seen_queries, seen_patches = {}, set()
     marker_only = verifier is not None and getattr(verifier.contract, "recommendation_only", False)
+    response = getattr(verifier.contract, "response", {}) if verifier else {}
     repair = verifier is not None and budget.max_reruns > 0 and not marker_only
     requested_patch = False
+    new_failure = None
     context = {**source.context, "sha": revision.sha, "comparison_sha": revision.base,
                "symptom": clean(symptom), "objective": "repair" if repair else "diagnose", "verification": None}
     result = {"mode": "open", "model": adviser.transport.model, "context": context, "observations": observations,
               "events": events, "attempts": attempts, "diagnosis": None}
+    if response:
+        result.update(actions=[], retries=[])
+        context.update(response=action_policy.public(response), objective="respond")
     if graph is not None:
         graph = graph.bind(revision, source)
         result.update(policy=policy, graph=graph.snapshot(), plans=[], trace=[])
 
     def finish(status, reason=""):
-        if status == "diagnosis_only" and marker_only:
+        if status == "diagnosis_only" and marker_only and not response:
             reason = "At least one check has only a success marker and no independent test or artifact evidence"
-        return {**result, "status": status, "reason": clean(reason), "usage": budget.usage()}
+        usage = budget.usage()
+        if response:
+            usage["retries"] = budget.retries
+        return {**result, "status": status, "reason": clean(reason), "usage": usage}
 
     def check_logs(run, label):
         names = []
@@ -141,7 +150,7 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
             result["compound"] = True
             return finish("diagnosis_only", "Independent findings require separate review")
         result["diagnosis"] = findings[0]
-        if not repair:
+        if not repair and not response:
             return finish("diagnosis_only", "Required observations confirmed within the proposed hypotheses")
         # Enter the same isolated repair path as the original mode. Further tool calls
         # may supply patch context but cannot overwrite the evidence-based finding.
@@ -192,16 +201,60 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 seen_queries[signature] = event["observation"] = key
                 history.append({**action, "id": key, "text": data})
                 continue
-            if kind not in ("diagnose", "propose"):
-                raise ValueError("Use exactly one kind: inspect, propose, diagnose or stop.")
+            if kind not in ("diagnose", "propose") and not (response and kind in ("retry", "clarify")):
+                raise ValueError("Choose a supported action for the current objective")
             finding = supported(reply, observations, limit=24 if graph is not None else 12)
-            if graph is not None:
+            cited = finding
+            if graph is not None and not budget.retries:
                 required = {ref["id"] for ref in result["diagnosis"]["evidence"]}
                 if not required <= {ref["id"] for ref in finding["evidence"]}:
                     raise ValueError("Cite every required observation in incident.confirmed.evidence")
                 finding = result["diagnosis"]
+            if response:
+                action, reason = action_policy.choose(
+                    response, kind=kind, target=contract.target, original=logs["@original/" + contract.target],
+                    finding=cited, observations=observations, budget=budget, can_verify=not marker_only,
+                    new_failure=new_failure)
+                decision = {"action": action, "reason": reason, "event": len(events) - 1,
+                            "evidence": [ref["id"] for ref in cited["evidence"]]}
+                result["actions"].append(decision)
+                if budget.retries and action != "stop":
+                    result.update(compound=True, findings=[result["retries"][0]["diagnosis"], finding])
             result["diagnosis"] = finding
             event.update({"kind": kind, **finding})
+            if response:
+                if action == "clarify":
+                    question = phrase(reply.get("question"), "developer question")
+                    if not question.endswith("?") or not any(c.isalnum() for c in question):
+                        raise ValueError("Ask a concrete question ending in a question mark")
+                    result["question"] = question
+                    return finish("needs_clarification", reason)
+                if action in ("stop", "diagnose"):
+                    return finish("action_blocked" if action == "stop" else "diagnosis_only", reason)
+                if action == "retry":
+                    budget.retries += 1
+                    retry = {"sha": revision.sha, "diagnosis": finding}
+                    result["retries"].append(retry)
+                    try:
+                        run = verifier.retry(budget)
+                    except ValueError as exc:
+                        retry["rejected"] = clean(str(exc))
+                        return finish("action_blocked", str(exc))
+                    retry["verification"] = run
+                    names = check_logs(run, "retry1")
+                    status, detail = action_policy.retry_outcome(run, target)
+                    retry["outcome"] = status
+                    if status != "investigate":
+                        return finish(status, detail)
+                    # Preserve the first finding, but do not use it to explain the new failure.
+                    new_failure = detail
+                    context.pop("confirmed", None)
+                    context["verification"]["logs"].extend(names)
+                    history.append({"first_finding": finding, "logs": names,
+                                    "feedback": "A different failure surfaced. Inspect and cite the retry log. "
+                                                "Do not repeat the run. Diagnose this new failure independently."})
+                    requested_patch = False
+                    continue
             if (kind == "diagnose" and repair and not requested_patch and not attempts
                     and budget.model_calls < budget.max_model_calls and budget.remaining(reserve=True) > 0):
                 requested_patch = True
@@ -221,27 +274,46 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 raise ValueError("This exact candidate was already attempted")
             if budget.reruns >= budget.max_reruns or not budget.remaining():
                 return finish("budget_exhausted", "Verification budget exhausted")
-            seen_patches.add(digest)
-            budget.reruns += 1
             attempt = {"patch": patch, "sha256": digest, "diagnosis": finding}
             attempts.append(attempt)
+            seen_patches.add(digest)
+            budget.reruns += 1
             try:
-                outcome = verifier.run(patch, budget)
+                kwargs = {"source_lines": action_policy.cited_lines(cited, observations)} if response else {}
+                outcome = verifier.run(patch, budget, **kwargs)
+            except action_policy.MissingCitation as e:
+                # The candidate never reached a check. Allow the same diff with better evidence.
+                attempts.pop()
+                seen_patches.remove(digest)
+                budget.reruns -= 1
+                decision.update(action="request_evidence", reason=str(e))
+                raise
             except UnsupportedEdit as e:
                 attempt["rejected"] = str(e)
                 event["outcome"] = "recommendation_only"
+                if response:
+                    decision.update(action="diagnose", reason=str(e))
                 return finish("diagnosis_only", str(e))
             except ValueError as e:
                 attempt["rejected"] = str(e)
                 event["outcome"] = "rejected"
+                if response:
+                    decision.update(action="reject", reason=clean(str(e)), attempt=len(attempts))
                 if budget.reruns >= budget.max_reruns:
                     event["feedback"] = clean(str(e))[:600]
                     return finish("verification_failed", "No permitted candidate passed verification")
                 raise
             attempt["verification"] = outcome
+            if response:
+                decision.update(action=outcome["action"], reason=outcome["reason"], attempt=len(attempts))
             candidate_logs = check_logs(outcome, f"candidate{len(attempts)}")
             conditions = outcome.get("conditions", {})
             if outcome["passed"]:
+                if response and outcome["action"] == "recommend":
+                    result["recommendation"] = action_policy.recommendation(
+                        contract, attempt, finding["cause"], cited["evidence"])
+                    event["outcome"] = "recommendation"
+                    return finish("recommendation", "Public checks passed in a copy. Developer review required")
                 event["outcome"] = "verified"
                 return finish("verified_repair")
             if (any(c["state"] == "unavailable" for c in outcome["checks"])
