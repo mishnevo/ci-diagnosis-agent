@@ -12,7 +12,10 @@ from ci_agent.observations import read_json, write_json
 FIXTURES = Path(__file__).with_name("open_cases")
 CASES = {
     "archive": {
-        "editable": "ci/*", "path": "ci/package.toml", "good": '"gztar"', "bad": '"zip"',
+        "path": "ci/package.toml", "good": '"gztar"', "bad": '"zip"',
+        "fields": [["format"]],
+        "control": {"path": "resources/version.txt", "find": "release=2", "replace": "release=3",
+                    "failure": "unexpected resource bytes"},
         "target": "consumer", "other": "existence", "failure": "not a gzip file",
         "markers": ["PASS downstream reads release", "PASS release exists"],
         "cause": "The packaging stage writes ZIP bytes under the gzip release name.",
@@ -20,7 +23,10 @@ CASES = {
         "test_quote": 'tarfile.open(path, "r:gz")',
     },
     "money": {
-        "editable": "src/*", "path": "src/Refund.java", "good": "HALF_UP", "bad": "HALF_EVEN",
+        "path": "src/Refund.java", "good": "HALF_UP", "bad": "HALF_EVEN",
+        "control": {"path": "src/Refund.java", "find": "return amount.setScale",
+                    "replace": "return amount.add(BigDecimal.TEN).setScale",
+                    "failure": "expected=10.01 actual=20.01"},
         "target": "ties", "other": "normal", "failure": "expected=10.01 actual=10.00",
         "markers": ["PASS settlement ties", "PASS settlement normal"],
         "cause": "Half-even rounds 10.005 down, but the settlement contract rounds half cents up.",
@@ -37,7 +43,8 @@ def git(project, *args):
 def prepare(folder, name, *, record=True):
     spec = CASES[name]
     project = folder / "project"
-    shutil.copytree(FIXTURES / name, project)
+    shutil.copytree(FIXTURES / name, project, ignore=shutil.ignore_patterns("__pycache__", "report.xml"))
+    shutil.copyfile(FIXTURES / "runner.py", project / "tests/runner.py")
     git(project, "init", "-q")
     git(project, "config", "user.email", "pilot@example.invalid")
     git(project, "config", "user.name", "Pilot")
@@ -52,11 +59,16 @@ def prepare(folder, name, *, record=True):
     (project / "release.txt").write_text("revision two\n")
     git(project, "add", ".")
     git(project, "commit", "-qm", "Prepare revision")
-    checks = [{"name": n, "argv": ["python3", "tests/check.py", n], "success": marker}
+    checks = [{"name": n, "argv": ["python3", "-B", "tests/check.py", n], "success": marker,
+               "junit": {"path": "report.xml", "tests": [f"ContractTest#test_{n}"]}}
               for n, marker in zip([spec["target"], spec["other"]], spec["markers"])]
+    checks[0]["failure"] = spec["failure"]
+    checks[0]["control"] = {**spec["control"], "test": checks[0]["junit"]["tests"][0]}
     # The operator specifies the failed check, not its cause. Gold and replay live OUTSIDE project/.
-    write_json(folder / "contract.json", {"target": spec["target"], "editable": [spec["editable"]],
-                                          "protected": ["tests/*"], "checks": checks})
+    contract = {"target": spec["target"], "editable": [spec["path"]], "protected": ["tests/*"], "checks": checks}
+    if "fields" in spec:
+        contract["fields"] = {spec["path"]: spec["fields"]}
+    write_json(folder / "contract.json", contract)
     if not record:
         return
     patch = "".join(difflib.unified_diff(bad.splitlines(True), good.splitlines(True),
@@ -95,13 +107,17 @@ def run(folder, name, image=None, provider="replay"):
     outcome = last.get("verification", {})
     checks = outcome.get("checks", [])
     original = report["baseline"]["checks"][0]
+    conditions = outcome.get("conditions", {})
     match = (report["status"] == "verified_repair" and proc.returncode == 0 and original["state"] == "failed"
-             and spec["failure"] in original.get("output", "") and outcome.get("passed") is True
+             and original.get("matches_failure") and spec["failure"] in original.get("output", "")
+             and outcome.get("passed") is True
+             and conditions == {"P": "passed", "J": "passed", "A": "not_applicable", "K": "passed"}
              and not git(folder / "project", "status", "--porcelain"))
     if provider == "replay":
         match = bool(match and report["diagnosis"]["cause"] == spec["cause"] and outcome["changed"] == [spec["path"]])
     return {"case": name, "provider": report["provider"], "status": report["status"], "match": match,
             "initial": original["state"], "checks": [c["name"] for c in checks], "changed": outcome.get("changed", []),
+            "conditions": conditions,
             "cause_assessment": "scripted response" if provider == "replay" else "review cited evidence separately",
             "observations": len(report["observations"]), "model_turns": report["usage"]["model_calls"]}
 

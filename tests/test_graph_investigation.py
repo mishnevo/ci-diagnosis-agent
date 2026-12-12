@@ -170,7 +170,7 @@ def test_repair_keeps_required_witnesses_and_reads_only_matching_check_logs(inci
 
         def run(self, patch, budget):
             self.calls.append(patch)
-            ok = patch == "revised"
+            ok = patch == "revised\n"
             return {"passed": ok, "checks": [{"name": "target", "state": "passed" if ok else "failed",
                     "matches_failure": patch is None, "_full_output": "original" if patch is None else "candidate"}]}
 
@@ -185,7 +185,8 @@ def test_repair_keeps_required_witnesses_and_reads_only_matching_check_logs(inci
     turns = [diagnose, inspect("@original"), {**propose, "evidence": [{"id": "E3", "line": 1}]},
              propose, inspect("@candidate1"), {**propose, "patch": "revised"}]
     result = incident(turns, verifier=verifier)
-    assert verifier.calls == [None, "first", "revised"] and result["status"] == "verified_repair"
+    assert verifier.calls == [None, "first\n", "revised\n"] and result["status"] == "verified_repair"
+    assert [a["patch"] for a in result["attempts"]] == verifier.calls[1:]
     assert "every required" in result["events"][2]["feedback"]
     assert result["diagnosis"]["cause"] == "Mismatch at receive"
     assert result["observations"]["E3"]["text"] == "1: original"

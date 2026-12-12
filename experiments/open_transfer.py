@@ -7,7 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from ci_agent.observations import write_json
+from ci_agent.observations import read_json, write_json
+from examples.transfer.pipeline import stage
 from experiments.transfer_cases import TEMPLATE, prepare as prepare_transfer
 
 STAGES = ("produce", "publish", "receive", "consume")
@@ -25,13 +26,16 @@ from pipeline import stage
 expected = json.loads(Path("contract.json").read_text())["artifact"]
 with TemporaryDirectory() as work:
     records = [stage(op, Path("."), Path(work)) for op in ("produce", "publish", "receive", "consume")]
-consumer = records[-1]
-if consumer["status"] == "missing":
-    raise SystemExit("JAR not found")
-digests = [record["inventory"].get(expected) for record in records]
-if (consumer["status"] != "passed" or consumer["requested"] != expected
-        or not all(digests) or len(set(digests)) != 1):
-    raise SystemExit("Artifact does not match the project contract")
+    consumer = records[-1]
+    if consumer["status"] == "missing":
+        raise SystemExit("JAR not found")
+    digests = [record["inventory"].get(expected) for record in records]
+    if (consumer["status"] != "passed" or consumer["requested"] != expected
+            or not all(digests) or len(set(digests)) != 1):
+        raise SystemExit("Artifact does not match the project contract")
+    # Export the actual consumer input before deleting the pipeline workspace.
+    with open("release.jar", "xb") as output:
+        output.write((Path(work) / "received" / expected).read_bytes())
 print("PASS artifact transfer")
 """
 
@@ -73,6 +77,10 @@ def prepare(folder: Path, slot: str):
     _git(project, "init", "-q", "--initial-branch=main")
     _git(project, "add", "--", "ci.json", *PROTECTED)
     _git(project, "commit", "-qm", "Reference revision")
+    # The fixture uses fixed ZipInfo timestamps and a stable entry order.
+    spec = read_json(project / "contract.json")
+    with tempfile.TemporaryDirectory(prefix="ci-reference-") as work:
+        reference = stage("produce", project, Path(work))["inventory"][spec["artifact"]]
     with tempfile.TemporaryDirectory(prefix="ci-input-") as tmp:
         sample = Path(tmp) / "project"
         prepare_transfer(slot, sample)
@@ -81,8 +89,11 @@ def prepare(folder: Path, slot: str):
     _record(project, logs)
     write_json(folder / "contract.json", {
         "target": "consume", "editable": ["ci.json"], "protected": list(PROTECTED),
+        "fields": {"ci.json": [["build_name"], ["publish_name"], ["consume_name"]]},
         "checks": [{"name": "consume", "argv": ["python3", "-B", "-c", CHECK],
-                    "success": "PASS artifact transfer", "failure": SYMPTOM}],
+                    "success": "PASS artifact transfer", "failure": SYMPTOM,
+                    "artifact": {"path": "release.jar", "sha256": reference,
+                                 "members": ["META-INF/MANIFEST.MF", spec["resource"]]}}],
     })
 
 
