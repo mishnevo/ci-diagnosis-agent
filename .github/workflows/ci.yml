@@ -115,7 +115,8 @@ jobs:
       - name: Reproduce and independently verify the CI and Java incidents
         run: |
           options=()
-          if ! (command -v bwrap && unshare -Urn bwrap --unshare-pid --ro-bind / / /usr/bin/true) >/dev/null 2>&1; then
+          if ! (command -v bwrap && unshare -Urn bwrap --unshare-pid --ro-bind / / /usr/bin/true &&
+                /usr/bin/javac -version 2>&1 | grep -q '^javac 21\.') >/dev/null 2>&1; then
             docker build --tag ci-open-jdk:pilot - <<'DOCKERFILE'
           FROM ubuntu:24.04
           RUN apt-get -o Acquire::Retries=3 update && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends python3 openjdk-21-jdk-headless && rm -rf /var/lib/apt/lists/*
@@ -124,6 +125,7 @@ jobs:
           fi
           python -m experiments.open_pilot --out results/open "${options[@]}"
           python -m experiments.verification_pilot --out results/open/verification "${options[@]}"
+          python -m experiments.action_pilot --out results/open/responses "${options[@]}"
       - name: Read the completed job and archive for this exact Actions attempt
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,4 +141,7 @@ jobs:
             results/open/*/result/
             results/open/verification/summary.json
             results/open/verification/*/result/
+            results/open/responses/summary.json
+            results/open/responses/money/evaluation.json
+            results/open/responses/*/result/
           if-no-files-found: error

@@ -35,14 +35,18 @@ class Budget:
     reserve_seconds: float = 3
     max_model_calls: int = 2
     max_tokens: int = 8192
+    max_retries: int = 1
     probes: int = field(default=0, init=False)
     api_calls: int = field(default=0, init=False)
     reruns: int = field(default=0, init=False)
+    retries: int = field(default=0, init=False)
     model_calls: int = field(default=0, init=False)
     charged_tokens: int = field(default=0, init=False)
     started: float = field(default_factory=time.monotonic, init=False, repr=False)
 
     def __post_init__(self):
+        if type(self.max_retries) is not int or self.max_retries not in (0, 1):
+            raise ValueError("A revision may be retried at most once")
         limits = (self.max_probes, self.max_api_calls, self.max_reruns, self.max_model_calls, self.max_tokens)
         if any(type(n) is not int or n < 0 for n in limits):
             raise ValueError("Counts in the budget must be nonnegative integers")

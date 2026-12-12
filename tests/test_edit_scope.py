@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from ci_agent.edit_scope import UnsupportedEdit, check_fields, validate_fields
+from ci_agent.edit_scope import UnsupportedEdit, check_constraints, check_fields, validate_constraints, validate_fields
 from ci_agent.open_sources import MAX_TEXT
 
 
@@ -83,3 +83,66 @@ def test_missing_selector_and_unsupported_format():
         check_fields("a.json", b'{"x":1}', b'{"x":2}', fields)
     with pytest.raises(ValueError, match="policy"):
         check_fields("b.json", b'{"x":1}', b'{"x":2}', fields)
+
+
+RELEASE = {"path": "ci.json", "keys": ["release"], "value": 21}
+
+
+def test_required_release_is_independent_of_edit_permission(tmp_path):
+    check_constraints(tmp_path, [])
+    path = tmp_path / "ci.json"
+    original, candidate = b'{"release":21}', b'{"release":17}'
+    path.write_bytes(original)
+    check_constraints(tmp_path, [RELEASE])
+    assert check_fields("ci.json", original, candidate, {"ci.json": [["release"]]}) == [["release"]]
+    path.write_bytes(candidate)
+    with pytest.raises(ValueError, match="constraint 1") as caught:
+        check_constraints(tmp_path, [RELEASE])
+    assert "17" not in str(caught.value)
+
+
+def test_nested_constraints_in_multiple_files(tmp_path):
+    (tmp_path / "ci.json").write_text('{"release":21,"jdk.name":"main"}')
+    (tmp_path / "build.toml").write_text('[ci]\nstrict = true\nmode = "full"\n')
+    rules = [RELEASE, {"path": "ci.json", "keys": ["jdk.name"], "value": "main"},
+             {"path": "build.toml", "keys": ["ci", "strict"], "value": True},
+             {"path": "build.toml", "keys": ["ci", "mode"], "value": "full"}]
+    check_constraints(tmp_path, rules)
+    (tmp_path / "build.toml").write_text('[ci]\nstrict = true\nmode = "private-value"\n')
+    with pytest.raises(ValueError, match="constraint 4") as caught:
+        check_constraints(tmp_path, rules)
+    assert "private-value" not in str(caught.value)
+
+
+@pytest.mark.parametrize("required,actual", [(True, 1), (0, False), (21, "21"), (21, 21.0), ("21", 21)])
+def test_constraint_requires_exact_type(tmp_path, required, actual):
+    (tmp_path / "ci.json").write_text(json.dumps({"release": actual}))
+    with pytest.raises(ValueError, match="constraint"):
+        check_constraints(tmp_path, [{**RELEASE, "value": required}])
+
+
+@pytest.mark.parametrize("rules", [
+    None, {}, [None], [RELEASE, RELEASE], [RELEASE, {**RELEASE, "value": 17}],
+    [{**RELEASE, "unknown": 1}], [{"keys": ["release"], "path": "ci.json"}],
+    [{**RELEASE, "value": None}], [{**RELEASE, "value": 21.0}], [{**RELEASE, "value": []}],
+    [{**RELEASE, "path": "*.json"}], [{**RELEASE, "path": "../ci.json"}],
+    [{**RELEASE, "path": "ci.yaml"}], [{**RELEASE, "keys": [""]}], [{**RELEASE, "keys": [0]}],
+])
+def test_invalid_constraints(rules):
+    with pytest.raises(ValueError):
+        validate_constraints(rules)
+
+
+@pytest.mark.parametrize("source", [None, "{}", '{"release":21,"release":21}', "not JSON", '["release"]'])
+def test_missing_or_ambiguous_constraint_is_not_accepted(tmp_path, source):
+    if source is not None:
+        (tmp_path / "ci.json").write_text(source)
+    with pytest.raises(ValueError, match="constraint"):
+        check_constraints(tmp_path, [RELEASE])
+
+
+def test_constraint_requires_a_regular_file_in_the_snapshot(tmp_path):
+    (tmp_path / "elsewhere.json").write_text('{"release":21}')
+    (tmp_path / "ci.json").symlink_to(tmp_path / "elsewhere.json")
+    with pytest.raises(ValueError, match="constraint"):
+        check_constraints(tmp_path, [RELEASE])
