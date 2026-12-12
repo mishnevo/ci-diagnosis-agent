@@ -207,7 +207,8 @@ class RunEvidence:
                 origin = a.get("workflow_run") or {}
                 when = timestamp(a.get("created_at"))
                 if (a.get("expired") or when < self.since or self.until and when >= self.until
-                        or origin and (origin.get("id") != self.run or origin.get("head_sha") != self.sha)):
+                        or origin and (origin.get("id") != self.run or origin.get("head_sha") != self.sha
+                                       or origin.get("run_attempt", self.context["attempt"]) != self.context["attempt"])):
                     continue
                 catalog[str(a["id"])] = a
             self.catalog = catalog
