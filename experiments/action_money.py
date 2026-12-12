@@ -15,13 +15,13 @@ QUESTION = ("Регламент требует округлять половин
             "Какой результат считать верным для 10.005 — 10.00 или 10.01?")
 
 
-def prepare(folder, ambiguous=False):
-    open_pilot.prepare(folder, "money")
+def prepare(folder, ambiguous=False, *, record=True):
+    open_pilot.prepare(folder, "money", record=record)
     contract = read_json(folder / "contract.json")
     rule = {"requirement": DISPUTED, "disputed": True} if ambiguous else {"requirement": REQUIREMENT}
     contract["response"] = {"application": ["src/*"], **rule}
     write_json(folder / "contract.json", contract)
-    if ambiguous:
+    if ambiguous and record:
         turns = read_json(folder / "replay.json")
         turns[-1] = {"kind": "clarify", "question": QUESTION, "evidence": turns[-1]["evidence"],
                      "cause": "The implementation rounds ties to even. The test expects 10.01 for 10.005."}

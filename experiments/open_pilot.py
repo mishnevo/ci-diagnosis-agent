@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from ci_agent.observations import read_json, write_json
+from experiments.open_transfer import _git
 
 FIXTURES = Path(__file__).with_name("open_cases")
 CASES = {
@@ -45,20 +46,20 @@ def prepare(folder, name, *, record=True):
     project = folder / "project"
     shutil.copytree(FIXTURES / name, project, ignore=shutil.ignore_patterns("__pycache__", "report.xml"))
     shutil.copyfile(FIXTURES / "runner.py", project / "tests/runner.py")
-    git(project, "init", "-q")
+    _git(project, "init", "-q", "--initial-branch=main")
     git(project, "config", "user.email", "pilot@example.invalid")
     git(project, "config", "user.name", "Pilot")
     (project / "release.txt").write_text("revision one\n")
-    git(project, "add", ".")
-    git(project, "commit", "-qm", "Reference revision")
+    _git(project, "add", ".")
+    _git(project, "commit", "-qm", "Reference revision")
     src = project / spec["path"]
     good = src.read_text()
     bad = good.replace(spec["good"], spec["bad"])
     assert good != bad
     src.write_text(bad)
     (project / "release.txt").write_text("revision two\n")
-    git(project, "add", ".")
-    git(project, "commit", "-qm", "Prepare revision")
+    _git(project, "add", ".")
+    _git(project, "commit", "-qm", "Prepare revision")
     checks = [{"name": n, "argv": ["python3", "-B", "tests/check.py", n], "success": marker,
                "junit": {"path": "report.xml", "tests": [f"ContractTest#test_{n}"]}}
               for n, marker in zip([spec["target"], spec["other"]], spec["markers"])]
