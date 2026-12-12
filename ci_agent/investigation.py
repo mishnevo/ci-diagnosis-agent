@@ -3,26 +3,13 @@
 import math
 import time
 from dataclasses import asdict, dataclass, field
-from itertools import combinations
 from typing import Callable
+
+from .selection import Fact, Probe, compare, confirmed, select
 
 
 class Unavailable(Exception):
     """A source cannot supply complete evidence for this attempt."""
-
-
-@dataclass(frozen=True)
-class Probe:
-    key: str
-    seconds: float
-    answers: tuple[str, ...] = ("yes", "no")
-
-
-@dataclass(frozen=True)
-class Fact:
-    value: str | None
-    source: str
-    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -86,7 +73,7 @@ def investigate(*, context, probes, initial, read: Callable[[str], Fact], budget
     if policy not in {"adaptive", "fixed"}:
         raise ValueError("Unknown selection policy")
     specs = {p.key: p for p in probes}
-    if len(specs) != len(probes) or any(not math.isfinite(p.seconds) or p.seconds <= 0 or not p.answers for p in probes):
+    if len(specs) != len(probes):
         raise ValueError("Invalid probe specifications")
     memory, signatures, facts, trace = {}, set(), {}, []
     known_locations = {h.location for h in initial} | set(context.get("additional_locations", ()))
@@ -109,9 +96,7 @@ def investigate(*, context, probes, initial, read: Callable[[str], Fact], budget
         if expand:
             for h in expand(facts):
                 register(h)
-        rejected = {k: [q for q, f in facts.items() if f.value is not None and q in h.predictions
-                        and f.value not in h.predictions[q]] for k, h in memory.items()}
-        active = [h for k, h in memory.items() if not rejected[k]]
+        active, rejected = compare(memory.values(), facts)
         # Ask initially and once more after new evidence has contradicted every known explanation.
         if adviser and (not facts or not active) and tuple(facts) not in advised_at:
             advised_at.add(tuple(facts))
@@ -136,30 +121,16 @@ def investigate(*, context, probes, initial, read: Callable[[str], Fact], budget
         if not active:
             stop = "no_supported_hypothesis"
             break
-        if len(active) == 1 and all(q in facts and facts[q].value in active[0].predictions[q] for q in active[0].required):
+        if len(active) == 1 and confirmed(active[0], facts):
             winner, stop = active[0], "confirmed"
             break
-        candidates = []
-        for p in probes:
-            if p.key in facts:
-                continue
-            pairs = sum(set(a.predictions.get(p.key, p.answers)).isdisjoint(b.predictions.get(p.key, p.answers))
-                        for a, b in combinations(active, 2))
-            direct = any(p.key in h.required for h in active)
-            if pairs or direct:
-                candidates.append((p, pairs, direct))
-        if not candidates:
-            stop = "budget_exhausted" if any("budget exhausted" in f.detail for f in facts.values()) else "insufficient_evidence"
+        decision = select(probes, active, facts, policy=policy, remaining_seconds=budget.remaining(reserve=reserve),
+                          remaining_probes=budget.max_probes - budget.probes)
+        if decision.chosen is None:
+            exhausted = decision.budget_exhausted or any("budget exhausted" in f.detail for f in facts.values())
+            stop = "budget_exhausted" if exhausted else "insufficient_evidence"
             break
-        allowed = [c for c in candidates if c[0].seconds <= budget.remaining(reserve=reserve)]
-        if budget.probes >= budget.max_probes or not allowed:
-            stop = "budget_exhausted"
-            break
-        if policy == "adaptive":
-            # Stable minimum preserves profile order for equal score and cost.
-            chosen, pairs, _ = min(allowed, key=lambda c: (-c[1] / c[0].seconds, c[0].seconds))
-        else:
-            chosen, pairs, _ = allowed[0]
+        chosen = decision.chosen.probe
         started = time.monotonic()
         budget.probes += 1
         try:
@@ -169,11 +140,12 @@ def investigate(*, context, probes, initial, read: Callable[[str], Fact], budget
         if fact.value is not None and fact.value not in chosen.answers:
             raise ValueError(f"Invalid answer for {chosen.key}")
         facts[chosen.key] = fact
-        trace.append({"probe": chosen.key, "before": [h.key for h in active], "separated_pairs": pairs,
-                      "estimated_seconds": chosen.seconds, "score": pairs / chosen.seconds,
-                      "alternatives": {p.key: n / p.seconds for p, n, _ in allowed},
+        trace.append({"probe": chosen.key, "before": [h.key for h in active],
+                      "separated_pairs": decision.chosen.separated_pairs,
+                      "estimated_seconds": chosen.seconds, "score": decision.chosen.score,
+                      "alternatives": {c.probe.key: c.score for c in decision.candidates},
                       "seconds": round(time.monotonic() - started, 5), "observation": asdict(fact)})
     return {"context": context, "policy": policy, "status": stop, "diagnosis": asdict(winner) if winner else None,
-            "open": [h.key for h in active], "rejected": {k: v for k, v in rejected.items() if v},
+            "open": [h.key for h in active], "rejected": rejected,
             "hypotheses": [asdict(h) for h in memory.values()], "observations": {k: asdict(v) for k, v in facts.items()},
             "trace": trace}

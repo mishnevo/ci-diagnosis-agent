@@ -1,0 +1,36 @@
+[
+  {
+    "kind": "plan",
+    "version": 1,
+    "probes": [
+      {"id": "q1", "op": "contains", "source": "produce", "item": "service-2.0.jar"},
+      {"id": "q2", "op": "contains", "source": "publish", "item": "service-2.0.jar"},
+      {"id": "q3", "op": "contains", "source": "receive", "item": "service-2.0.jar"},
+      {"id": "q4", "op": "equals", "source": "ci.json", "path": "consume_name", "item": "service-2.0.jar"},
+      {"id": "q5", "op": "same_bytes", "source": "publish", "other": "receive", "item": "service-2.0.jar"}
+    ],
+    "hypotheses": [
+      {
+        "id": "h1",
+        "cause": "Сборка не создала файл под требуемым именем.",
+        "location": "produce",
+        "predictions": {"q1": ["no"], "q2": ["no"], "q3": ["no"]},
+        "required": ["q1", "q2"]
+      },
+      {
+        "id": "h2",
+        "cause": "Нужный файл был собран, но в публикацию не попал.",
+        "location": "publish",
+        "predictions": {"q1": ["yes"], "q2": ["no"], "q3": ["no"]},
+        "required": ["q1", "q2"]
+      },
+      {
+        "id": "h3",
+        "cause": "Требуемый файл получен без изменений, но потребитель ищет другое имя.",
+        "location": "consume",
+        "predictions": {"q1": ["yes"], "q2": ["yes"], "q3": ["yes"], "q4": ["no"], "q5": ["yes"]},
+        "required": ["q2", "q3", "q4", "q5"]
+      }
+    ]
+  }
+]
