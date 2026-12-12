@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .actions_transfer import ActionsAPI
 from .adviser import Adviser, ChatCompletions
+from .incident_graph import IncidentGraph
 from .investigation import Budget, Unavailable
 from .observations import read_json, write_json
 from .open_investigation import Replay, investigate
@@ -15,6 +16,9 @@ from .open_verify import Contract, Verifier
 def add_arguments(commands):
     p = commands.add_parser("investigate-open", help="investigate CI with general evidence tools and an optional verifier")
     p.add_argument("--project", type=Path, required=True, help="root of a local Git checkout")
+    p.add_argument("--policy", choices=("model", "adaptive", "fixed"), default="model",
+                   help="model selects tools (default), or rank the model's predictions on an incident graph")
+    p.add_argument("--graph", type=Path, help="operator-owned JSON graph for adaptive or fixed investigation")
     p.add_argument("--revision", default="HEAD", help="incident commit in that checkout")
     p.add_argument("--base", help="ancestor for comparison; defaults to the incident's first parent")
     p.add_argument("--symptom", default="", help="initial symptom or failed step")
@@ -38,11 +42,13 @@ def add_arguments(commands):
 
 
 def execute(args):
+    if (args.graph is None) != (args.policy == "model"):
+        raise ValueError("--graph is required only with --policy adaptive or fixed")
     if bool(args.repo) != (args.run is not None) or (args.attempt is not None and args.run is None):
         raise ValueError("--run and --repo belong together; --attempt selects a run attempt")
     if args.run is not None and (args.log or args.artifact):
         raise ValueError("Choose GitHub evidence or explicitly attached local evidence")
-    if not (args.run is not None or args.log or args.artifact or args.contract):
+    if not (args.run is not None or args.log or args.artifact or args.contract or args.graph):
         raise ValueError("Supply a CI run, a log, an artifact or a reproducible check contract")
     if args.image and not args.contract:
         raise ValueError("--image selects a verification toolchain and requires --contract")
@@ -61,18 +67,26 @@ def execute(args):
     try:
         source = (RunEvidence(ActionsAPI(args.repo, budget), args.repo, args.run, args.attempt, revision.sha)
                   if args.run is not None else Evidence(args.log, args.artifact))
+        graph = IncidentGraph(read_json(args.graph), revision, source) if args.graph else None
         with tempfile.TemporaryDirectory(prefix="ci-open-original-") as tmp:
             verifier = Verifier(revision, contract, Path(tmp), args.image) if contract else None
-            result = investigate(revision, source, Adviser(provider), budget, verifier, args.symptom)
+            result = investigate(revision, source, Adviser(provider), budget, verifier, args.symptom,
+                                 policy=args.policy, graph=graph)
     except Unavailable as e:
-        result = {"mode": "open", "status": "insufficient_evidence", "context": {"sha": revision.sha, "run": args.run},
+        status = "budget_exhausted" if "budget exhausted" in str(e) else "insufficient_evidence"
+        result = {"mode": "open", "status": status, "context": {"sha": revision.sha, "run": args.run},
                   "reason": str(e), "usage": budget.usage()}
+        if args.graph:
+            result["policy"] = args.policy
     result["provider"] = "replay" if args.replay else "chat-completions"
     result["limits"] = {k: getattr(budget, k) for k in ("max_model_calls", "max_tokens", "max_probes",
                                                         "max_api_calls", "max_reruns", "seconds")}
     if result["status"] == "verified_repair":
         (out / "verified.patch").write_text(result["attempts"][-1]["patch"], encoding="utf-8")
     write_json(out / "investigation.json", result)
-    print(json.dumps({"status": result["status"], "diagnosis": result.get("diagnosis"), "reason": result.get("reason"),
-                      "report": str((out / "investigation.json").resolve())}, ensure_ascii=False))
+    summary = {"status": result["status"], "diagnosis": result.get("diagnosis"), "reason": result.get("reason"),
+               "report": str((out / "investigation.json").resolve())}
+    if result.get("compound"):
+        summary["findings"] = result["findings"]
+    print(json.dumps(summary, ensure_ascii=False))
     return int(result["status"] not in {"verified_repair", "diagnosis_only"})
