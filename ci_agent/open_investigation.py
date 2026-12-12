@@ -2,6 +2,8 @@
 import hashlib
 import json
 
+from .graph_investigation import diagnose
+from .graph_sources import FactReader
 from .investigation import Unavailable
 from .open_sources import clean, excerpt, observe
 
@@ -29,10 +31,10 @@ def phrase(value, label, limit=900):
     return clean(value.strip())
 
 
-def supported(reply, observations):
+def supported(reply, observations, *, limit=12):
     cause = phrase(reply.get("cause"), "cause")
     refs = reply.get("evidence")
-    if not isinstance(refs, list) or not 1 <= len(refs) <= 12:
+    if not isinstance(refs, list) or not 1 <= len(refs) <= limit:
         raise ValueError("Cite at least one observed excerpt")
     citations = []
     for ref in refs:
@@ -62,7 +64,27 @@ def supported(reply, observations):
     return {"cause": cause, "evidence": citations}
 
 
-def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
+def _read_tool(revision, source, logs, tool, args):
+    """Resolve ordinary evidence and isolated verification logs in either policy."""
+    if tool == "log" and isinstance(args.get("name"), str) and args["name"] in logs:
+        if set(args) - {"name", "start", "find"}:
+            raise ValueError("Unknown log arguments")
+        return excerpt(logs[args["name"]], args.get("start", 1), args.get("find", ""))
+    return observe(revision, source, tool, args)
+
+
+def _findings(versions, result):
+    findings = []
+    for version in versions:
+        refs = [{"id": result["references"][q], "line": 1} for q in version.required]
+        finding = supported({"cause": version.cause, "evidence": refs}, result["observations"], limit=16)
+        findings.append({**finding, "location": version.location, "hypothesis": version.key})
+    return findings
+
+
+def investigate(revision, source, adviser, budget, verifier=None, symptom="", *, policy="model", graph=None):
+    if policy not in ("model", "adaptive", "fixed") or (policy == "model") != (graph is None):
+        raise ValueError("Choose model without a graph, or adaptive/fixed with a graph")
     observations, events, history, attempts, logs = {}, [], [], [], {}
     seen_queries, seen_patches = {}, set()
     repair = verifier is not None and budget.max_reruns > 0
@@ -71,6 +93,9 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
                "symptom": clean(symptom), "objective": "repair" if repair else "diagnose", "verification": None}
     result = {"mode": "open", "model": adviser.transport.model, "context": context, "observations": observations,
               "events": events, "attempts": attempts, "diagnosis": None}
+    if graph is not None:
+        graph = graph.bind(revision, source)
+        result.update(policy=policy, graph=graph.snapshot(), plans=[], trace=[])
 
     def finish(status, reason=""):
         return {**result, "status": status, "reason": clean(reason), "usage": budget.usage()}
@@ -95,6 +120,27 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
         if target["state"] != "failed" or not target["matches_failure"]:
             return finish("not_reproduced", "Original target did not reproduce the required failure")
 
+    if graph is not None:
+        reader = FactReader(revision, source, graph.sources, logs)
+        versions, status, reason = diagnose(graph, reader, adviser, budget, result)
+        if not versions:
+            return finish(status, reason)
+        findings = _findings(versions, result)
+        result["findings"] = findings
+        if len(findings) > 1:
+            result["compound"] = True
+            return finish("diagnosis_only", "Independent findings require separate review")
+        result["diagnosis"] = findings[0]
+        if not repair:
+            return finish("diagnosis_only", "Required observations confirmed within the proposed hypotheses")
+        # Enter the same isolated repair path as the original mode. Further tool calls
+        # may supply patch context but cannot overwrite the evidence-based finding.
+        context["confirmed"] = findings[0]
+        history.extend({"id": ref, **entry} for ref, entry in observations.items())
+        history.append({"feedback": "Use incident.confirmed as the diagnosis. Inspect relevant files, then "
+                        "propose a minimal patch, citing the required observed evidence. If unsafe, stop."})
+        requested_patch = True
+
     while budget.remaining(reserve=True) > 0 and budget.model_calls < budget.max_model_calls:
         payload = {"incident": context, "history": history}
         reply, event = adviser.ask("open", payload, budget)
@@ -106,10 +152,14 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
             history.append({"feedback": event["feedback"]})
             continue
         if event["status"] != "received":
+            if graph is not None and event["status"] == "budget_exceeded":
+                return finish("budget_exhausted", "Token budget exceeded during repair")
             return finish(event["status"], "No usable provider response")
         kind = reply.get("kind")
         try:
             if kind == "stop":
+                if graph is not None:
+                    return finish("diagnosis_only", phrase(reply.get("reason"), "reason"))
                 return finish("insufficient_evidence", phrase(reply.get("reason"), "reason"))
             if kind == "inspect":
                 goal = phrase(reply.get("hypothesis"), "hypothesis")
@@ -126,12 +176,7 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
                     return finish("budget_exhausted", "Observation limit reached")
                 budget.probes += 1
                 seen_queries[signature] = "unavailable"
-                if tool == "log" and isinstance(args.get("name"), str) and args["name"] in logs:
-                    if set(args) - {"name", "start", "find"}:
-                        raise ValueError("Unknown log arguments")
-                    data = excerpt(logs[args["name"]], args.get("start", 1), args.get("find", ""))
-                else:
-                    data = observe(revision, source, tool, args)
+                data = _read_tool(revision, source, logs, tool, args)
                 key = f"E{len(observations)+1}"
                 observations[key] = {**action, "text": data}
                 seen_queries[signature] = event["observation"] = key
@@ -139,7 +184,12 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
                 continue
             if kind not in ("diagnose", "propose"):
                 raise ValueError("Use exactly one kind: inspect, propose, diagnose or stop.")
-            finding = supported(reply, observations)
+            finding = supported(reply, observations, limit=24 if graph is not None else 12)
+            if graph is not None:
+                required = {ref["id"] for ref in result["diagnosis"]["evidence"]}
+                if not required <= {ref["id"] for ref in finding["evidence"]}:
+                    raise ValueError("Cite every required observation in incident.confirmed.evidence")
+                finding = result["diagnosis"]
             result["diagnosis"] = finding
             event.update({"kind": kind, **finding})
             if (kind == "diagnose" and repair and not requested_patch and not attempts

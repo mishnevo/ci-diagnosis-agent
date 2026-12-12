@@ -69,6 +69,18 @@ def test_aliases_and_paraphrases_do_not_inflate_score(reply, inputs):
 @pytest.mark.parametrize("answer", ["yes", "no"])
 def test_missing_copy_cannot_have_a_predicted_digest_comparison(reply, inputs, answer):
     reply["hypotheses"][0]["predictions"]["q5"] = [answer]
+    reply["hypotheses"][0]["required"].append("q5")
+    with pytest.raises(ValueError, match="same_bytes"):
+        parse_plan(reply, **inputs)
+
+
+def test_digest_prediction_adds_both_prerequisites_and_requires_a_comparison(reply, inputs):
+    row = reply["hypotheses"][2]
+    row.update(predictions={"q5": ["yes"]}, required=["q5"])
+    plan = parse_plan(reply, **inputs)
+    assert plan.hypotheses[-1].predictions == {"publish": ("yes",), "receive": ("yes",), "copies": ("yes",)}
+    assert not compare(plan.hypotheses[-1:], {"publish": Fact("no", "E1")})[0]
+    row.update(predictions={"q2": ["yes"], "q5": ["yes"]}, required=["q2"])
     with pytest.raises(ValueError, match="same_bytes"):
         parse_plan(reply, **inputs)
 
