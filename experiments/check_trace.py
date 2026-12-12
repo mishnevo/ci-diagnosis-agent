@@ -103,6 +103,8 @@ def _replay(report):
 def check(report) -> int:
     """Return the number of replayed steps, raising ValueError on a mismatch."""
     try:
+        if "run" in report and "investigation" in report:
+            report = report["investigation"]
         return _replay(report)
     except (KeyError, TypeError, AttributeError, OverflowError) as exc:
         raise ValueError(f"Malformed investigation report: {exc}") from exc

@@ -55,6 +55,8 @@ def test_matrix_freezes_inputs_before_independent_assessment(tmp_path, runner, m
     assert len({r["plans_sha256"] for r in rows if r["mode"] in ("D", "D-fixed")}) == 1
     for row in rows:
         record = read_json(out / row["report"])
+        if row["mode"].startswith("D"):
+            assert compare.check_trace.check(record) == record["investigation"]["replayed_probes"]
         assert record["run"]["mode"] == row["mode"]
         assert row["passed"] == "True" and record["evaluation"]["checks"]["consume"] == "passed"
         assert not row["reported_tokens"] and not row["cost_usd"]
