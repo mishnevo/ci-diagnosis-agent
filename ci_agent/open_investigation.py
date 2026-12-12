@@ -39,9 +39,23 @@ def supported(reply, observations):
         if not isinstance(ref, dict) or not isinstance(ref.get("id"), str):
             raise ValueError("Invalid evidence reference")
         obs = observations.get(ref["id"])
+        if not obs:
+            raise ValueError(f"Unknown observation {ref['id']}. Cite an ID already returned by inspect.")
+        if "line" in ref:
+            number = ref["line"]
+            if type(number) is not int or number < 1:
+                raise ValueError("A citation needs a positive integer line number")
+            prefix = f"{number}: "
+            line = next((row[len(prefix):] for row in obs["text"].splitlines() if row.startswith(prefix)), "")
+            if not any(ch.isalnum() for ch in line):
+                raise ValueError(f"Line {number} is empty or absent in {ref['id']}. Use a displayed source line.")
+            if "quote" in ref and phrase(ref["quote"], "evidence quote", 500) not in line:
+                raise ValueError(f"Quote is absent from {ref['id']} line {number}. Check the cited line.")
+            citations.append({"id": ref["id"], "line": number, "quote": line})
+            continue
         quote = phrase(ref.get("quote"), "evidence quote", 500)
-        if not obs or not any(ch.isalnum() for ch in quote) or quote not in obs["text"]:
-            raise ValueError("Quote is absent from its cited observation")
+        if not any(ch.isalnum() for ch in quote) or quote not in obs["text"]:
+            raise ValueError(f"Quote is absent from {ref['id']}. Cite its displayed line number instead.")
         citations.append({"id": ref["id"], "quote": quote})
     if not any(observations[row["id"]]["tool"] in {"log", "file", "artifact", "changes"} for row in citations):
         raise ValueError("A file listing alone cannot support a diagnosis")
@@ -51,8 +65,10 @@ def supported(reply, observations):
 def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
     observations, events, history, attempts, logs = {}, [], [], [], {}
     seen_queries, seen_patches = {}, set()
+    repair = verifier is not None and budget.max_reruns > 0
+    requested_patch = False
     context = {**source.context, "sha": revision.sha, "comparison_sha": revision.base,
-               "symptom": clean(symptom), "verification": None}
+               "symptom": clean(symptom), "objective": "repair" if repair else "diagnose", "verification": None}
     result = {"mode": "open", "model": adviser.transport.model, "context": context, "observations": observations,
               "events": events, "attempts": attempts, "diagnosis": None}
 
@@ -83,6 +99,12 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
         payload = {"incident": context, "history": history}
         reply, event = adviser.ask("open", payload, budget)
         events.append(event)
+        if event["status"] == "invalid_response":
+            if len(events) > 1 and events[-2]["status"] == "invalid_response":
+                return finish("provider_error", "Two consecutive responses did not contain a JSON action")
+            event["feedback"] = "Your response was empty or malformed. Return exactly one JSON action, without Markdown."
+            history.append({"feedback": event["feedback"]})
+            continue
         if event["status"] != "received":
             return finish(event["status"], "No usable provider response")
         kind = reply.get("kind")
@@ -116,10 +138,18 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom=""):
                 history.append({**action, "id": key, "text": data})
                 continue
             if kind not in ("diagnose", "propose"):
-                raise ValueError("Unknown response kind")
+                raise ValueError("Use exactly one kind: inspect, propose, diagnose or stop.")
             finding = supported(reply, observations)
             result["diagnosis"] = finding
             event.update({"kind": kind, **finding})
+            if (kind == "diagnose" and repair and not requested_patch and not attempts
+                    and budget.model_calls < budget.max_model_calls and budget.remaining(reserve=True) > 0):
+                requested_patch = True
+                event["feedback"] = ("The diagnosis has supporting citations. If a safe fix is clear, return "
+                                     "kind propose with the cause, citations and a unified diff for verification. "
+                                     "You can inspect additional files or repeat diagnose to finish without a patch.")
+                history.append({**finding, "feedback": event["feedback"]})
+                continue
             if kind == "diagnose" or not verifier:
                 return finish("diagnosis_only", "Conclusion with source citations; repair unverified")
             patch = reply.get("patch")

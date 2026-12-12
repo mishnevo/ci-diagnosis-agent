@@ -3,16 +3,17 @@ import io
 import json
 import subprocess
 import sys
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from zipfile import ZipFile
 
 import pytest
 
-from ci_agent.adviser import Adviser
+from ci_agent.adviser import Adviser, ChatCompletions
 from ci_agent.investigation import Budget, Unavailable
 from ci_agent.observations import read_json
-from ci_agent.open_investigation import Replay, investigate
+from ci_agent.open_investigation import Replay, investigate, supported
 from ci_agent.open_sources import Evidence, Revision, RunEvidence, archive_text, observe
 from ci_agent.open_verify import Contract, apply_patch
 from experiments.open_pilot import git, prepare
@@ -35,6 +36,20 @@ def test_live_pilot_prepares_only_incident_and_verification_contract(tmp_path):
     tracked = git(tmp_path / "project", "ls-files").splitlines()
     assert tracked == ["release.txt", "src/Refund.java", "tests/check.py"]
     assert set(read_json(tmp_path / "contract.json")) == {"target", "editable", "protected", "checks"}
+
+
+def test_numbered_citation_uses_the_displayed_source_line():
+    observed = {"E4": {"tool": "log", "text": "18: before\n19: reader failed\n20: "}}
+    citation = {"id": "E4", "line": 19}
+    reply = {"cause": "Reader failed", "evidence": [citation]}
+    assert supported(reply, observed)["evidence"] == [{"id": "E4", "line": 19, "quote": "reader failed"}]
+    citation["quote"] = "invented error"
+    with pytest.raises(ValueError, match="absent"):
+        supported(reply, observed)
+    for bad in (1, 20, False, "19"):
+        reply["evidence"] = [{"id": "E4", "line": bad}]
+        with pytest.raises(ValueError):
+            supported(reply, observed)
 
 
 def test_live_http_protocol_chooses_filename_from_previous_log(incident, tmp_path, monkeypatch):
@@ -115,6 +130,50 @@ def test_snapshot_and_patch_scope(incident, tmp_path):
     git(incident.root, "commit", "-qm", "symbolic link")
     with pytest.raises(ValueError, match="symlinks"):
         Revision(incident.root).snapshot(tmp_path / "other")
+
+
+@pytest.mark.parametrize("second,status", [
+    ('{"kind":"stop","reason":"Missing source"}', "insufficient_evidence"),
+    ("bad JSON", "provider_error"),
+])
+def test_invalid_completion_gets_one_retry_with_accounted_usage(incident, monkeypatch, second, status):
+    turns = iter(["    ", second])
+    histories = []
+
+    def respond(self, request, timeout):
+        messages = json.loads(request.data)["messages"]
+        histories.append(json.loads(messages[-1]["content"])["history"])
+        message = {"content": next(turns)}
+        return io.BytesIO(json.dumps({"choices": [{"message": message}], "usage": {"total_tokens": 24}}).encode())
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", respond)
+    provider = ChatCompletions("https://api.deepseek.com", "deepseek-flash")
+    report = investigate(incident, Evidence(), Adviser(provider), Budget(max_model_calls=5, max_tokens=20000))
+    assert report["status"] == status and report["usage"]["charged_tokens"] == 48
+    assert len(histories) == 2 and histories[0] == [] and histories[1][0]["feedback"]
+    assert report["events"][0]["status"] == "invalid_response"
+    assert report["usage"]["probes"] == report["usage"]["verification_runs"] == 0
+
+
+def test_repair_goal_can_ask_once_for_patch_after_diagnosis(incident, tmp_path):
+    class Check:
+        contract = Contract(tmp_path / "contract.json")
+
+        def run(self, patch, budget):
+            return {"passed": patch is not None, "checks": [
+                {"name": "consumer", "state": "passed" if patch else "failed",
+                 "output": "not a gzip file", "matches_failure": True}]}
+
+    turns = read_json(tmp_path / "replay.json")
+    diagnosis = {**turns[-1], "kind": "diagnose"}
+    del diagnosis["patch"]
+    for following, expected in [(turns[-1], "verified_repair"), (diagnosis, "diagnosis_only")]:
+        responses = Replay([*turns[:-1], diagnosis, following])
+        report = investigate(incident, Evidence(), Adviser(responses),
+                             Budget(max_model_calls=10, max_tokens=120000), Check())
+        assert report["context"]["objective"] == "repair"
+        assert report["status"] == expected and report["usage"]["model_calls"] == 7
+        assert "propose" in report["events"][-2]["feedback"]
 
 
 def test_unknowns_budgets_and_abstention(incident, tmp_path):

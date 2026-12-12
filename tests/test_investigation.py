@@ -1,5 +1,8 @@
+import io
 import json
 import shutil
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -16,6 +19,42 @@ from experiments.transfer_cases import prepare
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("base,deepseek", [
+    ("https://api.deepseek.com", True),
+    ("https://api.deepseek.com/v1/", True),
+    ("https://api.openai.com/v1", False),
+])
+def test_model_request_uses_provider_output_limit(monkeypatch, base, deepseek):
+    def respond(self, request, timeout):
+        body = json.loads(request.data)
+        assert request.full_url == base.rstrip("/") + "/chat/completions"
+        assert body["response_format"] == {"type": "json_object"}
+        if deepseek:
+            assert body["max_tokens"] == 256 and "max_completion_tokens" not in body
+            assert body["thinking"] == {"type": "disabled"}
+        else:
+            assert body["max_completion_tokens"] == 256 and "max_tokens" not in body
+            assert "thinking" not in body
+        message = {"role": "assistant", "content": json.dumps({"kind": "stop", "reason": "Incomplete evidence"})}
+        return io.BytesIO(json.dumps({"choices": [{"message": message}], "usage": {"total_tokens": 84}}).encode())
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", respond)
+    transport = ChatCompletions(base, "deepseek-flash" if deepseek else "test-model")
+    answer, usage = transport.complete([{"role": "user", "content": "Return JSON."}], 256, 10)
+    assert answer["kind"] == "stop" and usage == 84
+
+
+def test_api_failure_records_status_without_credentials_or_response_body(monkeypatch):
+    def fail(self, request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 402, "sensitive details", {}, io.BytesIO(b"private"))
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail)
+    adviser = Adviser(ChatCompletions("https://api.deepseek.com", "deepseek-flash", "test-token"))
+    reply, event = adviser.ask("open", {}, Budget())
+    assert not reply and event["status"] == "provider_error" and event["http_status"] == 402
+    assert all(value not in str(event) for value in ("test-token", "private", "sensitive details"))
 
 
 @pytest.mark.parametrize("slot,location,queries", [
