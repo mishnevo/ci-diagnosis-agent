@@ -123,6 +123,7 @@ jobs:
             options=(--image ci-open-jdk:pilot)
           fi
           python -m experiments.open_pilot --out results/open "${options[@]}"
+          python -m experiments.verification_pilot --out results/open/verification "${options[@]}"
       - name: Read the completed job and archive for this exact Actions attempt
         env:
           GH_TOKEN: ${{ github.token }}
@@ -136,4 +137,6 @@ jobs:
             results/open/summary.json
             results/open/github.json
             results/open/*/result/
+            results/open/verification/summary.json
+            results/open/verification/*/result/
           if-no-files-found: error

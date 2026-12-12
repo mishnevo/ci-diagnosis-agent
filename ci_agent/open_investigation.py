@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from .edit_scope import UnsupportedEdit
 from .graph_investigation import diagnose
 from .graph_sources import FactReader
 from .investigation import Unavailable
@@ -87,7 +88,8 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
         raise ValueError("Choose model without a graph, or adaptive/fixed with a graph")
     observations, events, history, attempts, logs = {}, [], [], [], {}
     seen_queries, seen_patches = {}, set()
-    repair = verifier is not None and budget.max_reruns > 0
+    marker_only = verifier is not None and getattr(verifier.contract, "recommendation_only", False)
+    repair = verifier is not None and budget.max_reruns > 0 and not marker_only
     requested_patch = False
     context = {**source.context, "sha": revision.sha, "comparison_sha": revision.base,
                "symptom": clean(symptom), "objective": "repair" if repair else "diagnose", "verification": None}
@@ -98,6 +100,8 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
         result.update(policy=policy, graph=graph.snapshot(), plans=[], trace=[])
 
     def finish(status, reason=""):
+        if status == "diagnosis_only" and marker_only:
+            reason = "At least one check has only a success marker and no independent test or artifact evidence"
         return {**result, "status": status, "reason": clean(reason), "usage": budget.usage()}
 
     def check_logs(run, label):
@@ -113,12 +117,18 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
         base = result["baseline"] = verifier.run(None, budget)
         context["verification"] = {"target": contract.target, "editable": contract.editable,
                                    "protected": contract.protected, "logs": check_logs(base, "original"),
+                                   "fields": getattr(contract, "fields", {}),
                                    "image_id": getattr(verifier, "image", None)}
         if any(c["state"] == "unavailable" for c in base["checks"]):
             return finish("verification_unavailable", "Baseline checks could not execute")
         target = next(c for c in base["checks"] if c["name"] == contract.target)
         if target["state"] != "failed" or not target["matches_failure"]:
             return finish("not_reproduced", "Original target did not reproduce the required failure")
+        if "reproduction" in target:
+            if target["reproduction"]["state"] == "unknown":
+                return finish("verification_unavailable", "Original test report is unavailable or incomplete")
+            if target["reproduction"]["state"] != "passed":
+                return finish("not_reproduced", "No required test recorded the original failure")
 
     if graph is not None:
         reader = FactReader(revision, source, graph.sources, logs)
@@ -200,11 +210,12 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                                      "You can inspect additional files or repeat diagnose to finish without a patch.")
                 history.append({**finding, "feedback": event["feedback"]})
                 continue
-            if kind == "diagnose" or not verifier:
+            if kind == "diagnose" or not repair:
                 return finish("diagnosis_only", "Conclusion with source citations; repair unverified")
             patch = reply.get("patch")
             if not isinstance(patch, str) or not 1 <= len(patch) <= 48000:
                 raise ValueError("Missing or oversized unified diff")
+            patch = patch.rstrip("\n") + "\n"
             digest = hashlib.sha256(patch.encode()).hexdigest()
             if digest in seen_patches:
                 raise ValueError("This exact candidate was already attempted")
@@ -216,18 +227,33 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
             attempts.append(attempt)
             try:
                 outcome = verifier.run(patch, budget)
+            except UnsupportedEdit as e:
+                attempt["rejected"] = str(e)
+                event["outcome"] = "recommendation_only"
+                return finish("diagnosis_only", str(e))
             except ValueError as e:
                 attempt["rejected"] = str(e)
+                event["outcome"] = "rejected"
+                if budget.reruns >= budget.max_reruns:
+                    event["feedback"] = clean(str(e))[:600]
+                    return finish("verification_failed", "No permitted candidate passed verification")
                 raise
             attempt["verification"] = outcome
             candidate_logs = check_logs(outcome, f"candidate{len(attempts)}")
+            conditions = outcome.get("conditions", {})
             if outcome["passed"]:
+                event["outcome"] = "verified"
                 return finish("verified_repair")
-            if any(c["state"] == "unavailable" for c in outcome["checks"]):
-                return finish("verification_unavailable", "Candidate check could not execute")
-            feedback = {"candidate": digest, "patch": patch, "outcome": "failed", "logs": candidate_logs}
-            history.append({**finding, **feedback})
+            if (any(c["state"] == "unavailable" for c in outcome["checks"])
+                    or ("unknown" in conditions.values() and "failed" not in conditions.values())):
+                event["outcome"] = "unavailable"
+                return finish("verification_unavailable", "Required candidate evidence could not be obtained")
             event["outcome"] = "failed"
+            if budget.reruns >= budget.max_reruns:
+                return finish("verification_failed", "No candidate met all required conditions")
+            feedback = {"candidate": digest, "patch": patch, "outcome": "failed", "logs": candidate_logs,
+                        "conditions": conditions}
+            history.append({**finding, **feedback})
         except (ValueError, TypeError, Unavailable) as e:
             event["feedback"] = clean(str(e))[:600]
             history.append({"feedback": event["feedback"], "last_action": {

@@ -27,7 +27,9 @@ Check the failing output, relevant source and changes. Cite observation IDs and 
 from their text. The investigator retrieves exact quotes. A file listing alone is insufficient.
 For incident.objective repair, prefer propose once the issue is clear. Provide a minimal unified diff
 against the ORIGINAL revision with accurate hunk counts, context and indentation, omitting display numbers.
-Edit only permitted files. Never weaken checks. The verifier runs independently. After a failed proposal
+Edit only permitted files. When verification.fields is nonempty, edit only the listed scalar key paths.
+Never weaken checks. The verifier checks execution (P), required tests (J), artifact integrity (A)
+and unchanged controls (K) as applicable. After a failed proposal
 inspect candidate logs and revise the cumulative diff. Diagnose alone when a safe edit is unclear or
 the objective is diagnose. Stop if evidence is insufficient.""",
     "hypotheses": (

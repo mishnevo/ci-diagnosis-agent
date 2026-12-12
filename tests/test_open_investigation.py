@@ -3,7 +3,9 @@ import io
 import json
 import subprocess
 import sys
+import unittest
 import urllib.request
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from zipfile import ZipFile
@@ -17,6 +19,7 @@ from ci_agent.observations import read_json
 from ci_agent.open_investigation import Replay, investigate, supported
 from ci_agent.open_sources import Evidence, Revision, RunEvidence, archive_text, observe
 from ci_agent.open_verify import Contract, apply_patch
+from experiments.open_cases.runner import run as run_test
 from experiments.open_pilot import git, prepare
 
 
@@ -35,8 +38,28 @@ def test_live_pilot_prepares_only_incident_and_verification_contract(tmp_path):
     prepare(tmp_path, "money", record=False)
     assert {p.name for p in tmp_path.iterdir()} == {"project", "contract.json"}
     tracked = git(tmp_path / "project", "ls-files").splitlines()
-    assert tracked == ["release.txt", "src/Refund.java", "tests/check.py"]
+    assert tracked == ["release.txt", "src/Refund.java", "tests/check.py", "tests/runner.py"]
     assert set(read_json(tmp_path / "contract.json")) == {"target", "editable", "protected", "checks"}
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "error", "failure"])
+def test_pilot_runner_distinguishes_nonpassing_outcomes(tmp_path, monkeypatch, outcome):
+    class ContractTest(unittest.TestCase):
+        def test_required(self):
+            if outcome == "skipped":
+                self.skipTest("Test disabled")
+            if outcome == "error":
+                raise RuntimeError("Tool missing")
+            self.fail("Control defect detected")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["tests/check.py", "required"])
+    with pytest.raises(SystemExit) as exc:
+        run_test(ContractTest)
+    assert exc.value.code
+    case = ET.parse("report.xml").find("testcase")
+    assert case.attrib == {"classname": "ContractTest", "name": "test_required"}
+    assert [element.tag for element in case] == [outcome]
 
 
 @pytest.mark.parametrize("case,path,target,other,failure,cause", [
@@ -53,13 +76,27 @@ def test_investigate_open_default_replay(tmp_path, monkeypatch, case, path, targ
     proposal = read_json(replay)[-1]
     head = git(project, "rev-parse", "HEAD").strip()
     reference = git(project, "show", f"HEAD^:{path}")
+    contract = read_json(tmp_path / "contract.json")
+    assert contract["editable"] == [path]
+    if case == "archive":
+        assert contract["fields"] == {path: [["format"]]}
+    assert contract["checks"][0]["failure"] == failure
+    control = contract["checks"][0]["control"]
+    mutations = []
 
     # Keep Git snapshots, patch application and the verifier real. Only the sandboxed
     # commands are simulated here. The open-investigation CI job runs both toolchains.
     def run_check(directory, check, timeout, image, frozen):
-        failed = check["name"] == target and (directory / path).read_text() != reference
-        output = failure if failed else check["success"]
-        return {"name": check["name"], "state": "failed" if failed else "passed",
+        name = check["name"]
+        mutated = control["replace"] in (directory / control["path"]).read_text()
+        if mutated:
+            mutations.append(name)
+        failed = name == target and (mutated or (directory / path).read_text() != reference)
+        output = (control["failure"] if mutated else failure) if failed else check["success"]
+        entry = f"<failure>{output}</failure>" if failed else ""
+        (directory / "report.xml").write_text(
+            f'<testsuite><testcase classname="ContractTest" name="test_{name}">{entry}</testcase></testsuite>')
+        return {"name": name, "state": "failed" if failed else "passed", "exit": int(failed),
                 "output": output, "matches_failure": check.get("failure", "") in output}
 
     monkeypatch.setattr("ci_agent.open_verify.run_check", run_check)
@@ -83,6 +120,9 @@ def test_investigate_open_default_replay(tmp_path, monkeypatch, case, path, targ
     attempt, = report["attempts"]
     verified = attempt["verification"]
     assert verified["passed"] and verified["changed"] == [path]
+    assert verified["conditions"] == {"P": "passed", "J": "passed", "A": "not_applicable", "K": "passed"}
+    assert mutations == [target]
+    assert control["replace"] not in json.dumps(report["context"])
     assert [(c["name"], c["state"]) for c in verified["checks"]] == [(target, "passed"), (other, "passed")]
     assert (out / "verified.patch").read_text() == attempt["patch"] == proposal["patch"]
     assert git(project, "rev-parse", "HEAD").strip() == head
