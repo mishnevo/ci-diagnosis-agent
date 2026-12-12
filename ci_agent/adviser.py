@@ -119,6 +119,7 @@ class ChatCompletions:
 
     def complete(self, messages, max_output, timeout):
         self._request.usage = {}
+        self._request.metadata = {}
         body = {"model": self.model, "messages": messages, "response_format": {"type": "json_object"}}
         if self.deepseek:
             # Keep each JSON action within the investigator's small output allowance.
@@ -137,6 +138,13 @@ class ChatCompletions:
         if not isinstance(reply, dict):
             raise ValueError("Invalid response envelope")
         self._request.usage = _token_counts(reply.get("usage"))
+        model = reply.get("model")
+        if (isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._/-]{1,120}", model)
+                and _safe_reply(model, self.api_key)):
+            self._request.metadata["response_model"] = model
+        created = reply.get("created")
+        if type(created) is int and 0 < created < 2**32:
+            self._request.metadata["created_utc"] = created
         choice = reply["choices"][0]
         if not isinstance(choice, dict) or choice.get("finish_reason") not in {None, "stop"}:
             raise ValueError("Provider did not complete a proposal")
@@ -215,6 +223,7 @@ class Adviser:
             if isinstance(exc, urllib.error.HTTPError):
                 event["http_status"] = exc.code
         if isinstance(self.transport, ChatCompletions):
+            event.update(getattr(self.transport._request, "metadata", {}))
             usage = getattr(self.transport._request, "usage", None)
             if usage:
                 event["usage"] = usage
