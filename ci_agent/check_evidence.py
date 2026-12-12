@@ -94,7 +94,14 @@ def _counts(node, results):
 
 
 def _report(workspace, junit):
-    text = _read(workspace, junit["path"], MAX_TEXT).decode("utf-8-sig")
+    return _parse_report(_read(workspace, junit["path"], MAX_TEXT))
+
+
+def _parse_report(data: bytes):
+    """Use the same bounded JUnit profile for attached and freshly produced reports."""
+    if len(data) > MAX_TEXT:
+        raise ValueError("Oversized JUnit report")
+    text = data.decode("utf-8-sig")
     if "<!DOCTYPE" in text or "\x00" in text:
         raise ValueError("Unexpected XML declaration")
     root = ElementTree.fromstring(text)

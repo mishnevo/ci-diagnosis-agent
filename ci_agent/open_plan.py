@@ -33,6 +33,7 @@ possible, return {"kind":"stop","version":1,"reason":"what evidence is missing"}
 
 _FIELDS = {
     "contains": {"op", "source", "item"},
+    "passed": {"op", "source", "item"},
     "equals": {"op", "source", "path", "item"},
     "same_bytes": {"op", "source", "other", "item"},
 }
@@ -151,6 +152,11 @@ def request_plan(adviser, *, symptom, operations, locations, facts, budget, cont
     payload = {"symptom": clean(symptom), "operations": operations, "locations": list(locations),
                "facts": {k: {"value": f.value, "source": clean(f.source), "detail": clean(f.detail)}
                          for k, f in facts.items()}}
+    if any(op["op"] == "passed" for op in operations.values()):
+        payload["operation_notes"] = {
+            "passed": "For the exact JUnit Class#name, yes means passed, no means failure or error. "
+                      "Skipped or missing tests are unknown."
+        }
     if context is not None:
         payload["context"] = context
     events = []

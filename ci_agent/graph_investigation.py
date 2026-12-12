@@ -50,7 +50,7 @@ def _question(active, facts):
     return "Which observation distinguishes the remaining explanations?"
 
 
-def _observe(graph, reader, key, result):
+def observe_fact(graph, reader, key, result, *, diagnostic=True):
     op = graph.operations[key]
     fact = reader.read(op)
     observations = result["observations"]
@@ -61,6 +61,10 @@ def _observe(graph, reader, key, result):
         "scope": graph.scope, "sources": aliases, "complete": fact.value is not None, "fact": asdict(fact),
         "text": f"1: {key} = {fact.value or 'unknown'} ({fact.detail})",
     }
+    if not diagnostic:
+        # A manual query is not a planner decision or a raw source-code excerpt.
+        observations[ref].pop("probe")
+        observations[ref].update(tool="fact", args={"key": key})
     return fact, ref
 
 
@@ -70,6 +74,8 @@ def diagnose(graph, reader, adviser, budget, result):
     plans, trace = [], []
     result.update(graph=graph.snapshot(), plans=plans, trace=trace, references=refs, open=[], rejected={})
     last_request = -1
+    packet = result["context"].get("comparison")
+    forget = result.get("ablation") == "memory"
     while True:
         active, rejected = compare(memory.values(), facts)
         result.update(open=[h.key for h in active], rejected=rejected)
@@ -88,14 +94,21 @@ def diagnose(graph, reader, adviser, budget, result):
             question = _question(active, facts) if plans else "Which hypotheses explain the incident?"
             result["question"] = question
             # At most one expansion per evidence state. A reformulation is not a new observation.
-            if last_request == len(facts):
+            if last_request == len(trace):
                 return [], "insufficient_evidence", question
-            last_request = len(facts)
+            last_request = len(trace)
             context = {"scope": graph.scope, "order": graph.order, "transfers": graph.transfers,
-                       "question": question, "known": [asdict(h) for h in memory.values()],
-                       "rejected": rejected, "references": refs}
+                       "question": question}
+            if packet:
+                context["comparison"] = packet
+            if forget:
+                context["observed_text"] = [v["text"] for v in result["observations"].values()]
+                context["transfers"] = [{**e, "state": "declared", "evidence": []} for e in graph.transfers]
+            else:
+                context.update(known=[asdict(h) for h in memory.values()], rejected=rejected, references=refs)
             plan, events = request_plan(adviser, symptom=result["context"]["symptom"],
-                                        operations=graph.operations, locations=graph.sources, facts=facts,
+                                        operations=graph.operations, locations=packet["locations"] if packet else graph.sources,
+                                        facts={} if forget else facts,
                                         budget=budget, context=context)
             result["events"].extend(events)
             if plan is None:
@@ -103,8 +116,13 @@ def diagnose(graph, reader, adviser, budget, result):
                 status = {"invalid_response": "provider_error", "budget_exceeded": "budget_exhausted"}.get(
                     last["status"], last["status"])
                 return [], status, last.get("reason") or last.get("feedback") or question
+            if forget and plans:
+                memory.clear()
+                facts.clear()
+                refs.clear()
+                graph.update(facts, refs)
             added, retrospective = _extend(memory, plan, facts)
-            plans.append({"event": len(result["events"]) - 1, "after_probes": len(facts),
+            plans.append({"event": len(result["events"]) - 1, "after_probes": len(trace),
                           "retrospective": retrospective,
                           "question": question, "added": added, "hypotheses": [asdict(h) for h in memory.values()]})
             if not added:
@@ -119,7 +137,7 @@ def diagnose(graph, reader, adviser, budget, result):
         key = winner.probe.key
         started = time.monotonic()
         budget.probes += 1
-        facts[key], refs[key] = _observe(graph, reader, key, result)
+        facts[key], refs[key] = observe_fact(graph, reader, key, result)
         elapsed = time.monotonic() - started
         graph.update(facts, refs)
         after, exclusions = compare(memory.values(), facts)
