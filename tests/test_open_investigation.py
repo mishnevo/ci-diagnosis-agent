@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from ci_agent.__main__ import main
 from ci_agent.adviser import Adviser, ChatCompletions
 from ci_agent.investigation import Budget, Unavailable
 from ci_agent.observations import read_json
@@ -36,6 +37,56 @@ def test_live_pilot_prepares_only_incident_and_verification_contract(tmp_path):
     tracked = git(tmp_path / "project", "ls-files").splitlines()
     assert tracked == ["release.txt", "src/Refund.java", "tests/check.py"]
     assert set(read_json(tmp_path / "contract.json")) == {"target", "editable", "protected", "checks"}
+
+
+@pytest.mark.parametrize("case,path,target,other,failure,cause", [
+    ("archive", "ci/package.toml", "consumer", "existence", "not a gzip file",
+     "The packaging stage writes ZIP bytes under the gzip release name."),
+    ("money", "src/Refund.java", "ties", "normal", "expected=10.01 actual=10.00",
+     "Half-even rounds 10.005 down, but the settlement contract rounds half cents up."),
+], ids=["archive", "money"])
+def test_investigate_open_default_replay(tmp_path, monkeypatch, case, path, target, other, failure, cause):
+    prepare(tmp_path, case)
+    project = tmp_path / "project"
+    out = tmp_path / "result"
+    replay = tmp_path / "replay.json"
+    proposal = read_json(replay)[-1]
+    head = git(project, "rev-parse", "HEAD").strip()
+    reference = git(project, "show", f"HEAD^:{path}")
+
+    # Keep Git snapshots, patch application and the verifier real. Only the sandboxed
+    # commands are simulated here. The open-investigation CI job runs both toolchains.
+    def run_check(directory, check, timeout, image, frozen):
+        failed = check["name"] == target and (directory / path).read_text() != reference
+        output = failure if failed else check["success"]
+        return {"name": check["name"], "state": "failed" if failed else "passed",
+                "output": output, "matches_failure": check.get("failure", "") in output}
+
+    monkeypatch.setattr("ci_agent.open_verify.run_check", run_check)
+    monkeypatch.setattr(sys, "argv", ["ci_agent", "investigate-open", "--project", str(project),
+                                     "--contract", str(tmp_path / "contract.json"),
+                                     "--replay", str(replay), "--out", str(out)])
+    assert main() == 0
+    report = read_json(out / "investigation.json")
+    assert report["mode"] == "open" and report["provider"] == report["model"] == "replay"
+    assert report["status"] == "verified_repair" and report["context"]["sha"] == head
+    assert report["usage"]["model_calls"] == 6 and report["usage"]["probes"] == 5
+    assert report["usage"]["verification_runs"] == 1 and report["usage"]["api_calls"] == 0
+    assert [(e["tool"], e["observation"]) for e in report["events"][:-1]] == [
+        ("log", "E1"), ("file", "E2"), ("changes", "E3"), ("file", "E4"), ("changes", "E5")]
+    assert report["events"][-1]["kind"] == "propose"
+    assert report["observations"]["E1"]["args"]["name"] == "@original/" + target
+    assert failure in report["observations"]["E1"]["text"]
+    assert report["diagnosis"] == {"cause": cause, "evidence": proposal["evidence"]}
+    assert [citation["id"] for citation in report["diagnosis"]["evidence"]] == ["E1", "E2", "E4", "E5"]
+    assert [(c["name"], c["state"]) for c in report["baseline"]["checks"]] == [(target, "failed"), (other, "passed")]
+    attempt, = report["attempts"]
+    verified = attempt["verification"]
+    assert verified["passed"] and verified["changed"] == [path]
+    assert [(c["name"], c["state"]) for c in verified["checks"]] == [(target, "passed"), (other, "passed")]
+    assert (out / "verified.patch").read_text() == attempt["patch"] == proposal["patch"]
+    assert git(project, "rev-parse", "HEAD").strip() == head
+    assert not git(project, "status", "--porcelain")
 
 
 def test_numbered_citation_uses_the_displayed_source_line():

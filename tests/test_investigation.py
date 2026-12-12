@@ -15,7 +15,7 @@ from ci_agent.investigate_cli import conclusions
 from ci_agent.observations import read_json, write_json
 from ci_agent.python_investigation import run_python_project
 from ci_agent.transfer import HYPOTHESES, PROBES, run_local_transfer
-from experiments.transfer_cases import prepare
+from experiments.transfer_cases import CASES, prepare
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,24 +57,38 @@ def test_api_failure_records_status_without_credentials_or_response_body(monkeyp
     assert all(value not in str(event) for value in ("test-token", "private", "sensitive details"))
 
 
-@pytest.mark.parametrize("slot,location,queries", [
-    ("a", "producer", ["published", "produced"]),
-    ("b", "publication", ["published", "produced"]),
-    ("c", "consumer", ["published", "received", "requested_expected_name", "same_bytes"]),
+@pytest.mark.parametrize("policy", ["adaptive", "fixed"])
+@pytest.mark.parametrize("slot,location,adaptive,fixed", [
+    ("a", "producer", ["published", "produced"], ["produced", "published"]),
+    ("b", "publication", ["published", "produced"], ["produced", "published"]),
+    ("c", "consumer", ["published", "received", "requested_expected_name", "same_bytes"],
+     ["produced", "published", "received", "requested_expected_name", "same_bytes"]),
 ])
-def test_real_handoff_evidence_and_isolated_repair(tmp_path, slot, location, queries):
+def test_real_handoff_evidence_and_isolated_repair(tmp_path, slot, location, policy, adaptive, fixed):
     project = tmp_path / "project"
     prepare(slot, project)
-    before = (project / "ci.json").read_bytes()
-    result = run_local_transfer(project, Budget())
+    field, diagnosis = CASES[slot]
+    queries = adaptive if policy == "adaptive" else fixed
+
+    def inputs():
+        return {p.relative_to(project): p.read_bytes() for p in project.rglob("*") if p.is_file()}
+
+    before = inputs()
+    result = run_local_transfer(project, Budget(), policy)
     initial, candidate = result["rounds"]
     d = initial["investigation"]
     assert initial["stages"]["consume"]["status"] == "missing"
-    assert d["diagnosis"]["location"] == location
+    assert d["policy"] == policy and d["status"] == "confirmed"
+    assert (d["diagnosis"]["key"], d["diagnosis"]["location"]) == (diagnosis, location)
     assert [s["probe"] for s in d["trace"]] == queries
-    assert d["trace"][0]["separated_pairs"] == 2 and d["trace"][0]["score"] == 2
-    assert all(candidate["verification"]["checks"].values()) and result["status"] == "verified_repair"
-    assert (project / "ci.json").read_bytes() == before
+    assert result["usage"]["probes"] == len(queries)
+    assert d["trace"][0]["separated_pairs"] == 2
+    assert d["trace"][0]["score"] == (2 if policy == "adaptive" else 1)
+    assert initial["candidate"] == {"file": "ci.json", "key": field, "old": "service-1.0.jar", "new": "service-2.0.jar"}
+    assert result["status"] == "verified_repair" and result["usage"]["verification_runs"] == 1
+    assert candidate["stages"]["consume"]["status"] == "passed"
+    assert candidate["verification"] == {"confirmed": True, "checks": {"P": True, "J": True, "A": True, "K": True}}
+    assert inputs() == before
 
 
 def test_compound_and_verification_budget(tmp_path):
