@@ -93,6 +93,10 @@ def diagnose(graph, reader, adviser, budget, result):
         if not decision.chosen:
             question = _question(active, facts) if plans else "Which hypotheses explain the incident?"
             result["question"] = question
+            # A new plan must require an unobserved operation. An unknown
+            # answer also consumes its probe. The memory ablation can reread.
+            if not forget and graph.operations.keys() <= facts.keys():
+                return [], "insufficient_evidence", "No unobserved operation remains. " + question
             # At most one expansion per evidence state. A reformulation is not a new observation.
             if last_request == len(trace):
                 return [], "insufficient_evidence", question

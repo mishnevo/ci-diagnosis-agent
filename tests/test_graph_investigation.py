@@ -147,6 +147,27 @@ def test_two_independent_defects_are_recorded_separately(incident):
     assert not result["attempts"] and check(result) == 2
 
 
+@pytest.mark.parametrize("policy", ["adaptive", "fixed", "reserve"])
+def test_exhausted_catalogue_never_sends_a_redundant_plan_request(tmp_path, policy):
+    revision = SimpleNamespace(sha="a" * 40, base=None)
+    scope = {"repository": "local/project", "run": 5, "attempt": 2, "sha": revision.sha}
+    path = tmp_path / "build.log"
+    path.write_text('CI-TRANSFER build {"inventory":{}}')
+    evidence = Evidence([path])
+    source = {"kind": "log", "name": path.name, "stage": "build", "signals": ["inventory"],
+              "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    spec = {"version": 1, "scope": scope, "sources": {"build": source}, "order": [], "transfers": []}
+    graph = IncidentGraph(spec, revision, evidence)
+    proposal = {"kind": "plan", "version": 1,
+                "probes": [{"id": "q", **next(iter(graph.operations.values()))}],
+                "hypotheses": [version("x", "build", q="no")]}
+    report = investigate(revision, evidence, Adviser(Replay([proposal])), Budget(max_model_calls=5),
+                         None, "Missing output", policy=policy, graph=graph)
+    assert report["status"] == "insufficient_evidence" and not report["diagnosis"]
+    assert "No unobserved operation" in report["reason"]
+    assert report["usage"]["model_calls"] == 1 and check(report) == 1
+
+
 def test_provider_failure_and_probe_limit_have_different_statuses(incident):
     class Offline:
         model = "disconnected"
