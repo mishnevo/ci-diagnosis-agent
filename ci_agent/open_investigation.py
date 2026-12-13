@@ -113,6 +113,10 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
         if (graph is None or comparison.get("sha") != revision.sha
                 or comparison.get("operations") != graph.operations):
             raise ValueError("Comparison packet must match the incident revision and operations")
+        if ablation == "graph" and "workflow" in comparison:
+            workflow = {**comparison["workflow"], "order": [], "links": [], "archives": {},
+                        "omitted_transfer_probes": 0}
+            comparison = {**comparison, "workflow": workflow}
         context["comparison"] = comparison
         result["ablation"] = ablation
     planned = policy != "model"

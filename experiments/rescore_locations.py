@@ -39,7 +39,7 @@ def _packet(archive, case):
     return packet
 
 
-def audit(path):
+def audit(path, assessment=None):
     rows = []
     with path.open("rb") as stream, ZipFile(stream) as archive:
         if len(archive.namelist()) != len(set(archive.namelist())):
@@ -54,9 +54,19 @@ def audit(path):
                 or type(repeats) is not int or repeats < 1 or len(modes) != len(set(modes))
                 or not cases or len({c["case"] for c in cases}) != len(cases)):
             raise ValueError("Invalid comparison manifest")
+        if bool(settings.get("external")) != bool(assessment):
+            raise ValueError("Supply --assessment only for external archives and always for those archives")
+        private = None
+        if assessment:
+            from .external_assessment import load_assessments
+            private = load_assessments(assessment, [c["case"] for c in cases])
+            if digest(private) != _read(archive, "grading.json")["assessment_sha256"]:
+                raise ValueError("Different external assessment")
         for case in cases:
             key, sha = case["case"], case["sha"]
-            expected = answer_key(key, sha)
+            expected = private[key] if private else answer_key(key, sha)
+            if expected["sha"] != sha:
+                raise ValueError("Reference revision mismatch")
             packet = _packet(archive, case) if not case.get("unavailable") else None
             for mode in modes:
                 for repeat in range(1, repeats + 1):
@@ -87,10 +97,11 @@ def audit(path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--assessment", type=Path, help="private rubric for external cases only")
     parser.add_argument("--out", type=Path, help="new JSON file, stdout by default")
     args = parser.parse_args(argv)
     try:
-        data = json.dumps(audit(args.archive), indent=2, ensure_ascii=False)
+        data = json.dumps(audit(args.archive, args.assessment), indent=2, ensure_ascii=False)
         if args.out:
             with args.out.open("x", encoding="utf-8") as stream:
                 print(data, file=stream)

@@ -34,6 +34,7 @@ possible, return {"kind":"stop","version":1,"reason":"what evidence is missing"}
 _FIELDS = {
     "contains": {"op", "source", "item"},
     "passed": {"op", "source", "item"},
+    "mentions": {"op", "source", "item"},
     "equals": {"op", "source", "path", "item"},
     "same_bytes": {"op", "source", "other", "item"},
 }
@@ -157,6 +158,9 @@ def request_plan(adviser, *, symptom, operations, locations, facts, budget, cont
             "passed": "For the exact JUnit Class#name, yes means passed, no means failure or error. "
                       "Skipped or missing tests are unknown."
         }
+    if any(op["op"] == "mentions" for op in operations.values()):
+        payload.setdefault("operation_notes", {})["mentions"] = (
+            "The pinned job log contains the literal symptom. Absence from the log does not rule out a cause.")
     if context is not None:
         payload["context"] = context
     events = []

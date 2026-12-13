@@ -109,12 +109,16 @@ class FactReader:
     def __init__(self, revision, evidence, sources, logs):
         self.revision, self.evidence = revision, evidence
         self.sources, self.logs = sources, logs
+        inventories = getattr(evidence, "inventories", None)
+        self._inventories = inventories if isinstance(inventories, dict) else {}
         self._data, self._parsed = {}, {}
 
     def _fetch(self, kind, name):
         try:
             if kind == "file":
                 data = self.revision.file(relative(name))
+            elif kind == "artifact" and name in self._inventories:
+                data = self.evidence.read(self._inventories[name])
             elif kind == "artifact":
                 data = self.evidence.archive(name)
             elif name.startswith("@"):
@@ -140,9 +144,13 @@ class FactReader:
         if kind != "file" and "sha256" in spec and hashlib.sha256(data).hexdigest() != spec["sha256"]:
             raise _Unknown("Source SHA-256 mismatch")
         try:
+            if kind == "signal":
+                return data.decode("utf-8-sig")
             if kind == "log":
                 return _inventory(data, spec["stage"])
             if kind == "artifact":
+                if name in self._inventories:
+                    return _json(data)
                 return _archive(data)
             if kind == "junit":
                 from .check_evidence import _parse_report
@@ -175,6 +183,13 @@ class FactReader:
                 value = _setting(self._source(alias, ("file",)), operation["path"])
                 match = value == item
                 detail = "Setting matches contract" if match else "Setting differs from contract"
+            elif op == "mentions":
+                spec = self.sources[alias]
+                if spec["kind"] != "log" or item not in spec.get("signals", []):
+                    raise _Unknown("Undeclared log signal")
+                text = _cached(self._parsed, ("signal", alias), lambda: self._parse({**spec, "kind": "signal"}))
+                match = item in text
+                detail = "Literal found in the job log" if match else "Literal absent from the job log"
             elif op == "contains":
                 match = relative(item) in self._source(alias, ("log", "artifact"))
                 detail = "Present in complete inventory" if match else "Absent from complete inventory"

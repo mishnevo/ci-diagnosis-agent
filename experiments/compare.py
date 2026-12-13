@@ -63,7 +63,11 @@ def _attempt(folder, work, case, mode, transport, calibration, limits):
     if (revision.git("status", "--porcelain") or revision.sha != case["sha"]
             or revision.sha != start["sha"] or digest(start) != case["start_sha256"]):
         raise ValueError("Unexpected incident revision or start packet")
-    source = Evidence(sorted((folder / "logs").iterdir()))
+    if case.get("external"):
+        from .external_cases import evidence
+        source = evidence(folder)
+    else:
+        source = Evidence(sorted((folder / "logs").iterdir()))
     if mode == "A":
         return compare_baselines.rules(revision, source, start, Budget(**limits))
     adviser = Adviser(transport)
@@ -165,7 +169,7 @@ def _score(task):
     # This process is started only after all strategies have finished.
     from .compare_evaluator import answer_key, evaluate
 
-    out, row, case = task
+    out, row, case, *private = task
     path = out / row["report"]
     raw = read_json(path)
     started = perf_counter()
@@ -176,8 +180,14 @@ def _score(task):
         try:
             if input_digest(folder) != case["inputs_sha256"]:
                 raise ValueError("Frozen inputs changed before assessment")
-            grade = evaluate(folder, answer_key(row["case"], case["sha"]), raw["proposal"],
-                             image=case["image"], packet=read_json(folder / "start.json"))
+            if case.get("external"):
+                expected, = private
+                if expected["sha"] != case["sha"]:
+                    raise ValueError("Assessment belongs to a different incident revision")
+            else:
+                expected = answer_key(row["case"], case["sha"])
+            grade = evaluate(folder, expected, raw["proposal"], image=case["image"],
+                             packet=read_json(folder / "start.json"), investigation=raw["investigation"])
         except (ValueError, OSError) as exc:
             grade = {"status": "evaluation_unavailable", "available": False, "reason": type(exc).__name__}
     row.update(evaluation_status=grade["status"], evaluation_seconds=round(perf_counter() - started, 4))
@@ -190,7 +200,16 @@ def _score(task):
 
 def run(args):
     out = args.out.resolve()
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, mode=0o700)
+    if args.external:
+        from . import external_cases
+        external = external_cases.descriptors(args.external)
+        if not args.assessment.is_file() or args.assessment.is_symlink():
+            raise ValueError("Missing or unavailable private assessment file")
+        args.cases = list(external)
+        if args.short_pilot and len(external) > 3:
+            raise ValueError("A short pilot allows up to three external cases")
+        (out / ".gitignore").write_text("*\n", encoding="utf-8")
     live = None
     if args.provider == "chat-completions" and set(args.modes) != {"A"}:
         try:
@@ -204,6 +223,16 @@ def run(args):
         ids.append("03")
     for key in ids:
         folder = out / "inputs" / key
+        if args.external:
+            try:
+                cases[key], turns[key] = external_cases.prepare(folder, external[key],
+                                                               replay=args.provider == "replay", image=args.image)
+                if args.provider == "replay" and any(not turns[key].get(m[0]) for m in args.modes if m != "A"):
+                    raise ValueError("Missing selected mode in external Replay")
+            except (OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                raise ValueError(f"{key}: unavailable external input ({type(exc).__name__})") from None
+            development.append(folder)
+            continue
         try:
             cases[key], turns[key] = compare_cases.prepare(folder, key, replay=args.provider == "replay", image=args.image)
             development.append(folder)
@@ -211,9 +240,19 @@ def run(args):
             cases[key] = {"case": key, "family": compare_cases.CASES[key][0], "sha": None,
                           "start_sha256": None, "unavailable": str(exc)[:300]}
             turns[key] = {}
-    calibration = (read_json(args.calibration) if args.calibration else
-                   calibrate(development, args.samples, allow_partial=True) if development else {})
+    if args.calibration:
+        calibration = read_json(args.calibration)
+    elif args.external:
+        # A missing transfer observation cannot supply a duration for calibration.
+        # Use an explicitly equal cost unless the operator supplied frozen timings.
+        kinds = {op["op"] for folder in development
+                 for op in read_json(folder / "start.json")["operations"].values()}
+        calibration = {"version": 1, "clock": "equal", "seconds": dict.fromkeys(sorted(kinds), 1)}
+    else:
+        calibration = calibrate(development, args.samples, allow_partial=True) if development else {}
     settings = _settings(args, live, calibration)
+    if args.external:
+        settings["external"] = True
     write_json(out / "calibration.json", calibration)
     write_json(out / "manifest.json", {"settings": settings, "settings_sha256": digest(settings),
                                        "cases": [cases[k] for k in args.cases]})
@@ -230,11 +269,18 @@ def run(args):
         print(key, mode, repeat, row["status"], flush=True)
     if live and args.short_pilot:
         live.api_key = None
+    if args.short_pilot:
+        # A bad private rubric or failed scoring worker must not lose the cost record.
+        write_json(out / "receipt.json", short_pilot.receipt([task[1] for task in tasks], args.provider, live))
+    if args.external:
+        # Reference data is opened only after the final strategy has stopped.
+        from .external_assessment import load_assessments
+        private = load_assessments(args.assessment, args.cases)
+        write_json(out / "grading.json", {"assessment_sha256": digest(private)})
+        tasks = [(*task, private[task[1]["case"]]) for task in tasks]
     with ProcessPoolExecutor(max_workers=2) as pool:
         rows = list(pool.map(_score, tasks))
     summary = write_summary(out, sorted(rows, key=lambda r: (r["repeat"], r["case"], args.modes.index(r["mode"]))))
-    if args.short_pilot:
-        write_json(out / "receipt.json", short_pilot.receipt(rows, args.provider, live))
     print(f'{summary["runs"]} runs on {summary["cases"]} development cases. See {out / "summary.md"}')
     if stopped:
         print(stopped)
@@ -249,6 +295,8 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="new directory for the series")
     parser.add_argument("--image", help="local verification image, otherwise Bubblewrap")
     parser.add_argument("--cases", nargs="+", choices=compare_cases.CASES)
+    parser.add_argument("--external", type=Path, nargs="+", help="trusted development incident descriptors")
+    parser.add_argument("--assessment", type=Path, help="private external reference file, opened after collection")
     parser.add_argument("--modes", nargs="+", choices=MODES)
     parser.add_argument("--seed", type=int, help="shuffle attempts within each repeat using this seed")
     parser.add_argument("--short-pilot", action="store_true", help="one pass, A-D, up to three cases. "
@@ -261,6 +309,10 @@ def main(argv=None):
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--calibration", type=Path, help="reuse a frozen calibration JSON")
     args = parser.parse_args(argv)
+    if bool(args.external) != bool(args.assessment) or (args.external and args.cases):
+        parser.error("Use --external together with --assessment and without --cases")
+    if args.external and args.provider == "chat-completions" and not args.short_pilot:
+        parser.error("A live external development pilot requires --short-pilot and --max-usd")
     if args.short_pilot:
         args.cases = args.cases or ["03"]
         args.modes = args.modes or list("ABCD")
