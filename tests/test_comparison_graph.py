@@ -44,10 +44,10 @@ def incident(tmp_path):
                           revision, evidence)
     packet = {"sha": revision.sha, "operations": graph.operations, "locations": ["publish", "receive"]}
 
-    def run(turns, *, policy="adaptive", ablation=None, override=None):
+    def run(turns, *, policy="adaptive", ablation=None, override=None, verifier=None):
         replay = RecordingReplay(turns)
         report = investigate(revision, evidence, Adviser(replay), Budget(max_tokens=64000, max_model_calls=5),
-                             symptom="Missing package", policy=policy, graph=graph,
+                             symptom="Missing package", policy=policy, graph=graph, verifier=verifier,
                              comparison={**packet, **(override or {})}, ablation=ablation)
         return report, replay.requests
 
@@ -130,3 +130,29 @@ def test_model_cannot_invent_a_fact_key(incident):
 def test_comparison_must_match_the_bound_incident(incident, override):
     with pytest.raises(ValueError, match="Comparison packet"):
         incident([], override=override)
+
+
+@pytest.mark.parametrize("policy", ["model", "adaptive"])
+def test_location_details_survive_confirmation_but_cannot_replace_it(incident, policy):
+    verifier = SimpleNamespace(
+        contract=SimpleNamespace(target="receive", editable=[], protected=[]),
+        run=lambda *_: {"checks": [{"name": "receive", "state": "failed", "matches_failure": True}]},
+    )
+    packet = {"stages": ["publish", "receive"], "files": ["ci.json"],
+              "locations": ["publish", "receive", "ci.json"]}
+    first = ({"kind": "inspect", "tool": "fact", "args": {"key": RECEIVE},
+              "hypothesis": "Package missing", "expect": "Not present"}
+             if policy == "model" else plan("h", "receive", "Package missing", receive="no"))
+    action = {"kind": "diagnose", "location": "receive", "cause": "Evidence found",
+              "evidence": [{"id": "E1", "line": 1}],
+              "localization": {"stage": "receive", "file": "ci.json", "symbol": "target"}}
+    conflict = ({**action, "localization": {"stage": "publish"}} if policy == "model"
+                else {**action, "location": "publish", "localization": {"stage": "publish"}})
+    report, _ = incident([first, conflict, action, action], policy=policy, override=packet, verifier=verifier)
+    assert report["status"] == "diagnosis_only"
+    assert report["diagnosis"]["location"] == "receive"
+    assert report["diagnosis"]["localization"] == action["localization"]
+    assert "feedback" in report["events"][1]
+    if policy == "adaptive":
+        assert report["diagnosis"]["cause"] == "Package missing"
+        assert "localization" not in report["context"]["confirmed"]

@@ -11,6 +11,9 @@ from itertools import combinations
 from typing import Protocol, TypeVar
 
 
+GRAPH_POLICIES = ("adaptive", "fixed", "reserve")
+
+
 @dataclass(frozen=True)
 class Probe:
     key: str
@@ -91,18 +94,41 @@ class Selection:
     chosen: Candidate | None
     candidates: tuple[Candidate, ...]
     budget_exhausted: bool
+    reserve_candidates: tuple[str, ...] = ()
+
+
+def _can_finish(probe, active, facts):
+    """Could this last read directly confirm one explanation and exclude every rival?
+
+    This is only a prediction. Actual observations must still pass the normal
+    confirmation rules. In particular an earlier unknown cannot act as a witness.
+    """
+    key = probe.key
+    for h in active:
+        if key not in h.required or not h.predictions.get(key):
+            continue
+        if any(q not in facts or facts[q].value is None or facts[q].value not in h.predictions[q]
+               for q in h.required if q != key):
+            continue
+        unique = set(h.predictions[key]).intersection(probe.answers)
+        for other in active:
+            if other.key != h.key:
+                unique.difference_update(other.predictions.get(key, probe.answers))
+        if unique:
+            return True
+    return False
 
 
 def select(probes: Iterable[Probe], active: Sequence[HypothesisLike], facts: Mapping[str, Fact], *,
            policy: str, remaining_seconds: float, remaining_probes: int,
            unavailable: Collection[str] = ()) -> Selection:
-    """Select from the same eligible probes for both policies.
+    """Select from the same eligible probes for every graph policy.
 
     remaining_seconds is the diagnostic allowance after any verification reserve.
     Facts include attempted but inconclusive reads. Unavailable keys denote sources
     already known to be inaccessible, without attempting another read.
     """
-    if policy not in {"adaptive", "fixed"}:
+    if policy not in GRAPH_POLICIES:
         raise ValueError("Unknown selection policy")
     seen = set(facts).union(unavailable)
     candidates = []
@@ -120,8 +146,12 @@ def select(probes: Iterable[Probe], active: Sequence[HypothesisLike], facts: Map
         candidates.append(candidate)
     if not candidates:
         return Selection(None, (), blocked)
-    # Stable minimum keeps registry order on exact ties. Required observations
-    # with zero score remain available after all separating probes are exhausted.
-    chosen = (min(candidates, key=lambda c: (-c.score, c.probe.seconds))
-              if policy == "adaptive" else candidates[0])
-    return Selection(chosen, tuple(candidates), False)
+    if policy == "fixed":
+        return Selection(candidates[0], tuple(candidates), False)
+    # Reserve only the last read. Fall back to the adaptive ranking when no
+    # single read could complete a diagnosis. Stable ties keep registry order.
+    reserve = []
+    if policy == "reserve" and remaining_probes == 1:
+        reserve = [c for c in candidates if _can_finish(c.probe, active, facts)]
+    chosen = min(reserve or candidates, key=lambda c: (-c.score, c.probe.seconds))
+    return Selection(chosen, tuple(candidates), False, tuple(c.probe.key for c in reserve))

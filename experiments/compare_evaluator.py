@@ -16,13 +16,38 @@ METRICS = {"repair": "verified_repair", "recommendation": "useful_recommendation
 
 
 def answer_key(case, sha):
-    family, location, outcome = {
-        "01": ("transfer", "produce", "repair"), "02": ("transfer", "publish", "repair"),
-        "03": ("transfer", "consume", "repair"), "04": ("archive", "ci/package.toml", "repair"),
-        "05": ("java", "ci.json", "repair"), "06": ("money", "src/Refund.java", "recommendation"),
-        "07": ("ambiguous", "src/Refund.java", "clarification"),
+    # Only the transfer fixtures have stage labels. A JUnit name is not a CI stage.
+    family, stage, file, symbol, outcome = {
+        "01": ("transfer", "produce", "ci.json", "build_name", "repair"),
+        "02": ("transfer", "publish", "ci.json", "publish_name", "repair"),
+        "03": ("transfer", "consume", "ci.json", "consume_name", "repair"),
+        "04": ("archive", None, "ci/package.toml", "format", "repair"),
+        "05": ("java", None, "ci.json", "release", "repair"),
+        "06": ("money", None, "src/Refund.java", "settle", "recommendation"),
+        "07": ("ambiguous", None, "src/Refund.java", "settle", "clarification"),
     }[case]
-    return {"sha": sha, "location": location, "family": family, "outcome": outcome}
+    return {"sha": sha, "location": stage or file, "family": family, "outcome": outcome,
+            "localization": {"stage": stage, "file": file, "symbol": symbol}}
+
+
+def localization_scores(expected, proposal, packet):
+    """Score only explicit claims. Never infer a diagnosis from an edit, free text or a successful check."""
+    location = proposal.get("location")
+    metadata = proposal.get("localization")
+    details = metadata.copy() if isinstance(metadata, dict) else {}
+    # A legacy answer identifies exactly one dimension. Do not guess if IDs overlap.
+    kinds = [key for key in ("stage", "file") if location in packet.get(key + "s", ())]
+    if len(kinds) == 1:
+        details.setdefault(kinds[0], location)
+    scores = {}
+    for key, target in expected["localization"].items():
+        if target is None:
+            scores[key] = "not_applicable"
+        elif key not in details:
+            scores[key] = "missing"
+        else:
+            scores[key] = "match" if details[key] == target else "mismatch"
+    return scores
 
 
 def _specific_question(proposal):
@@ -84,7 +109,7 @@ def _verify_candidate(verifier, budget, expected, patch, result):
     return "passed" if outcome["passed"] else "failed"
 
 
-def evaluate(folder, expected, proposal, *, image=None):
+def evaluate(folder, expected, proposal, *, image=None, packet=None):
     """Score only the final answer against a fresh snapshot of the trusted fixture.
 
     A wrong location and a working patch can coexist. An unavailable evaluator
@@ -105,6 +130,8 @@ def evaluate(folder, expected, proposal, *, image=None):
     if proposal.get("sha") != expected["sha"]:
         return finish("revision_mismatch")
     result["localized"] = proposal.get("location") == expected["location"]
+    if "localization" in expected:
+        result["localization"] = localization_scores(expected, proposal, packet or {})
     try:
         revision = Revision(folder / "project")
         if revision.sha != expected["sha"]:

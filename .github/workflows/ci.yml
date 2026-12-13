@@ -37,6 +37,18 @@ jobs:
           path: ${{ runner.temp }}/probe-study
           if-no-files-found: error
 
+      - name: Compare last-read confirmation against both baselines without a provider
+        run: |
+          python -m experiments.probe_study --reserve --out "$RUNNER_TEMP/probe-reserve"
+          cat "$RUNNER_TEMP/probe-reserve/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve the last-read experiment separately
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-reserve-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/probe-reserve
+          if-no-files-found: error
+
       - name: Run the application and diagnose the result
         run: python -m ci_agent pilot --project demo --out results
 
@@ -150,6 +162,11 @@ jobs:
           for mode, group in summary["modes"].items():
               expected = {"A": 3, "B": 6, "D-no-precheck": 6}.get(mode, 7)
               assert group["metrics"]["passed"]["successful_runs"] == expected, mode
+              labels = group["localization"]
+              assert labels["stage"].get("match") == 3, mode
+              assert labels["stage"].get("not_applicable", 0) == (0 if mode == "A" else 4), mode
+              for key in ("file", "symbol"):
+                  assert labels[key] == {"match": group["supported_runs"]}, (mode, key)
           PY
       - name: Preserve the comparison and individual decisions
         if: ${{ !cancelled() && hashFiles('results/comparison/manifest.json') != '' }}

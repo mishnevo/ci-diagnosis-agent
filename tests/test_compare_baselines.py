@@ -21,6 +21,8 @@ def test_rules_use_recorded_observations_and_the_incident_snapshot(tmp_path, slo
     result = rules(revision, logs, {"sha": revision.sha}, Budget())
     assert result["status"] == "proposed" and result["proposal"]["location"] == stage
     assert result["proposal"]["sha"] == revision.sha
+    field = {"a": "build_name", "b": "publish_name", "c": "consume_name"}[slot]
+    assert result["proposal"]["localization"] == {"stage": stage, "file": "ci.json", "symbol": field}
     assert not result["events"] and result["usage"]["model_calls"] == result["usage"]["verification_runs"] == 0
     assert len(result["trace"]) == result["usage"]["probes"] == count
     copy = tmp_path / "check"
@@ -100,3 +102,25 @@ def test_one_shot_redacts_secrets_and_never_uses_another_revision(monkeypatch):
     result = oneshot(REVISION, start, Adviser(spy), Budget())
     assert result["status"] == "abstained" and "synthetic-secret" not in repr(spy.payloads)
     assert "synthetic-secret" in start["log"]
+
+
+def test_one_turn_accepts_partial_explicit_details_without_extracting_the_patch_target():
+    packet = {**START, "locations": ["produce", "ci.json"], "stages": ["produce"], "files": ["ci.json"]}
+    answer = {**ANSWER, "location": "ci.json", "localization": {"symbol": "build_name"}}
+    spy = Spy(answer)
+    result = oneshot(REVISION, packet, Adviser(spy), Budget())
+    assert result["proposal"] == {"sha": REVISION.sha, **answer}
+    assert spy.payloads == [packet]
+
+
+@pytest.mark.parametrize("details", [
+    {}, None, "build_name", {"symbol": "   "}, {"symbol": "\u0000"}, {"symbol": "\ud800"},
+    {"symbol": ["build_name"]}, {"symbol": "x" * 257}, {"path": "ci.json"},
+    {"stage": "publish"}, {"stage": "ci.json"}, {"file": "produce"}, {"file": "../unknown"},
+])
+def test_one_turn_rejects_malformed_or_contradictory_localization(details):
+    packet = {**START, "locations": ["produce", "publish", "ci.json"],
+              "stages": ["produce", "publish"], "files": ["ci.json"]}
+    spy = Spy({**ANSWER, "localization": details})
+    result = oneshot(REVISION, packet, Adviser(spy), Budget())
+    assert result["status"] == "invalid_response" and "localization" not in result["proposal"]

@@ -13,8 +13,8 @@ from ci_agent.open_sources import Revision
 
 
 # Specific lines in these public development fixtures, not a general localisation rule.
-_SOURCES = {"archive": ("ci/package.toml", 1), "java": ("ci.json", 2),
-            "money": ("src/Refund.java", 6), "ambiguous": ("src/Refund.java", 6)}
+_SOURCES = {"archive": ("ci/package.toml", 1, "format"), "java": ("ci.json", 2, "release"),
+            "money": ("src/Refund.java", 6, "settle"), "ambiguous": ("src/Refund.java", 6, "settle")}
 
 
 class ScriptedReplay(Replay):
@@ -61,6 +61,7 @@ def _transfer(folder):
          "hypothesis": "The consumer cannot find its input.", "expect": "A missing JAR at consumption."},
         _inspect("ci.json"),
         {"kind": "propose", "location": stages[field],
+         "localization": {"stage": stages[field], "file": "ci.json", "symbol": field},
          "cause": f"{field} names {config[field]} instead of the required {expected}.",
          "evidence": [{"id": "E1", "line": 2, "quote": "JAR not found"},
                       {"id": "E2", "line": line, "quote": config[field]}],
@@ -101,16 +102,17 @@ def scripts(folder: Path, family: str) -> dict[str, list[dict]]:
     if family == "transfer":
         turns, plans, path, line = _transfer(folder)
     elif family in _SOURCES:
-        path, line = _SOURCES[family]
+        path, line, symbol = _SOURCES[family]
         turns = read_json(folder / "replay.json")
         for turn in turns:
             if turn["kind"] in ("propose", "clarify"):
                 turn["location"] = path
+                turn["localization"] = {"file": path, "symbol": symbol}
         plans = _plans(read_json(folder / "contract.json"), family, path, turns[-1]["cause"])
     else:
         raise ValueError("Unknown development case family")
 
     actions = [turn for turn in turns if turn["kind"] in ("propose", "clarify")]
-    first = {k: v for k, v in actions[0].items() if k in ("location", "cause", "patch", "question")}
+    first = {k: v for k, v in actions[0].items() if k in ("location", "localization", "cause", "patch", "question")}
     repair = [{**turn, "evidence": {"confirmed_and_file_line": line}} for turn in actions]
     return {"B": [first], "C": turns, "D": [*plans, _inspect(path), *repair]}

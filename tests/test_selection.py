@@ -81,7 +81,7 @@ def test_policies_differ_only_in_order_and_ties_preserve_registry_order():
     assert fixed.chosen.probe.key == "slow"
 
 
-@pytest.mark.parametrize("policy", ["adaptive", "fixed"])
+@pytest.mark.parametrize("policy", ["adaptive", "fixed", "reserve"])
 def test_eligibility_budget_and_reason_for_stopping(policy):
     keys = ("unavailable", "unknown", "expensive", "affordable", "optional")
     probes = [Probe(q, 4 if q == "expensive" else 1) for q in keys]
@@ -100,3 +100,47 @@ def test_eligibility_budget_and_reason_for_stopping(policy):
     stopped = select(probes, [h], facts, remaining_probes=1, **limits)
     assert stopped.chosen is None and not stopped.budget_exhausted
     assert not confirmed(h, facts)
+
+
+def test_reserve_changes_only_the_last_read_and_keeps_witness_requirements():
+    versions = [
+        Version("one", {"split": ("yes",), "direct": ("yes",)}, ("direct",)),
+        Version("two", {"split": ("no",), "direct": ("no",)}, ("direct",)),
+    ]
+    probes = [Probe("split", 1), Probe("direct", 2)]
+
+    def choose(policy, count, seconds=2):
+        return select(probes, versions, {}, policy=policy, remaining_seconds=seconds, remaining_probes=count)
+
+    assert choose("reserve", 2) == choose("adaptive", 2)
+    adaptive, reserve = choose("adaptive", 1), choose("reserve", 1)
+    assert reserve.candidates == adaptive.candidates
+    assert adaptive.chosen.probe.key == "split"
+    assert reserve.chosen.probe.key == "direct" and reserve.reserve_candidates == ("direct",)
+    assert choose("reserve", 1, seconds=1) == choose("adaptive", 1, seconds=1)
+    assert not confirmed(versions[0], {"direct": Fact(None, "E1")})
+
+
+def test_reserve_ignores_unfinished_witnesses_and_rivals_with_missing_predictions():
+    first = Version("one", {"split": ("yes",), "direct": ("no",), "prior": ("no",)}, ("direct", "prior"))
+    second = Version("two", {"split": ("no",), "direct": ("yes",), "prior": ("no",)}, ("prior",))
+    missing = Version("third", {"split": ("no",)}, ("split",))
+    probes = [Probe("split", 1), Probe("direct", 2)]
+
+    def reserve(versions, prior):
+        return select(probes, versions, {"prior": Fact(prior, "E1")}, policy="reserve",
+                      remaining_seconds=2, remaining_probes=1).reserve_candidates
+
+    assert reserve([first, second], "no") == ("direct",)
+    assert reserve([first, second], None) == ()
+    assert reserve([first, second, missing], "no") == ()
+
+
+def test_last_read_may_have_one_distinguishing_outcome_among_several():
+    probe = Probe("check", 1, ("a", "b", "c"))
+    versions = [Version("first", {"check": ("a", "b")}, ("check",)),
+                Version("second", {"check": ("b", "c")}, ("check", "other"))]
+    decision = select([probe], versions, {}, policy="reserve", remaining_seconds=1, remaining_probes=1)
+    assert decision.reserve_candidates == ("check",)
+    remaining, _ = compare(versions, {"check": Fact("b", "E1")})
+    assert remaining == versions

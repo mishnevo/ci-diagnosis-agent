@@ -58,12 +58,20 @@ def _test(release, components):
     return ET.tostring(suite)
 
 
+def _batches(layout):
+    batches = {component: (component,) if layout == "independent" else COMPONENTS[:i + 1]
+               for i, component in enumerate(COMPONENTS)}
+    if layout == "cross":
+        # A useful split which is not a direct witness of the failure boundary.
+        batches["cross"] = ("core", "web")
+    return batches
+
+
 def _record(folder, revision, layout):
     folder.mkdir()
     release = json.loads(revision.file("release.json"))
     sources = {}
-    for i, stage in enumerate(COMPONENTS):
-        batch = COMPONENTS[:i + 1] if layout == "cumulative" else (stage,)
+    for stage, batch in _batches(layout).items():
         data = _test(release, batch)
         path = folder / f"{stage}.xml"
         path.write_bytes(data)
@@ -74,19 +82,17 @@ def _record(folder, revision, layout):
 
 def _plan(layout):
     """Predict all single defects before reading any reports. Do not label the incident."""
-    probes = [{"id": c, "op": "passed", "source": c, "item": TEST} for c in COMPONENTS]
+    batches = _batches(layout)
+    probes = [{"id": c, "op": "passed", "source": c, "item": TEST} for c in batches]
     hypotheses = []
     for i, component in enumerate(COMPONENTS):
         # For cumulative checks require both sides of the first failure boundary.
         required = [component]
-        affected = {component}
-        if layout == "cumulative":
-            affected.update(COMPONENTS[i + 1:])
-            if i:
-                required.append(COMPONENTS[i - 1])
+        if layout != "independent" and i:
+            required.append(COMPONENTS[i - 1])
         hypotheses.append({"id": f"h{i}", "cause": f"Stale release version in {component}.",
                            "location": component, "required": required,
-                           "predictions": {c: ["no" if c in affected else "yes"] for c in COMPONENTS}})
+                           "predictions": {c: ["no" if component in batch else "yes"] for c, batch in batches.items()}})
     return {"kind": "plan", "version": 1, "probes": probes, "hypotheses": hypotheses}
 
 
@@ -101,15 +107,33 @@ def _trial(revision, evidence, graph, plan, policy, limit):
     return report
 
 
-def _summarize(rows):
+def _paired(indexed, left, right):
+    # Compare lengths only when both policies reached the right conclusion.
+    pairs = [(value, indexed[right][key]) for key, value in indexed[left].items()]
+    both = [(a, b) for a, b in pairs if a["correct"] and b["correct"]]
+    return {
+        "both_correct": len(both),
+        f"only_{left}_correct": sum(a["correct"] and not b["correct"] for a, b in pairs),
+        f"only_{right}_correct": sum(b["correct"] and not a["correct"] for a, b in pairs),
+        "neither_correct": sum(not a["correct"] and not b["correct"] for a, b in pairs),
+        f"{right}_shorter_if_both_correct": sum(b["probes"] < a["probes"] for a, b in both),
+        f"{right}_longer_if_both_correct": sum(b["probes"] > a["probes"] for a, b in both),
+        "same_length_if_both_correct": sum(a["probes"] == b["probes"] for a, b in both),
+    }
+
+
+def _summarize(rows, layouts=LAYOUTS, strategies=POLICIES):
     summary = {"series": "synthetic_control", "provider": "replay", "phase": "diagnosis_only",
                "family": "release_version_drift", "scenarios": len(COMPONENTS), "runs": len(rows),
                "orders_per_scenario": math.factorial(len(COMPONENTS)),
                "equal_probe_costs": True, "layouts": {}, "paired": {}}
-    for layout, limit in itertools.product(LAYOUTS, LIMITS):
+    if "reserve" in strategies:
+        summary.update(series="synthetic_reserve", reserve_vs_adaptive={},
+                       orders_per_scenario={k: math.factorial(len(_batches(k))) for k in layouts})
+    for layout, limit in itertools.product(layouts, LIMITS):
         group = [row for row in rows if row["layout"] == layout and row["limit"] == limit]
         policies, indexed = {}, {}
-        for policy in POLICIES:
+        for policy in strategies:
             trials = [row for row in group if row["policy"] == policy]
             indexed[policy] = {(r["scenario"], r["order_id"]): r for r in trials}
             policies[policy] = {"runs": len(trials), "confirmed": sum(r["confirmed"] for r in trials),
@@ -120,19 +144,14 @@ def _summarize(rows):
                                 "mean_probes_by_defect": {c: fmean(r["probes"] for r in trials if r["defect"] == c)
                                                           for c in COMPONENTS},
                                 "mean_probes": fmean(r["probes"] for r in trials)}
+            if "reserve" in strategies:
+                wrong = [r for r in trials if r["first_wrong"]]
+                policies[policy].update(false_confirmations=sum(r["confirmed"] and not r["correct"] for r in trials),
+                                        first_wrong_runs=len(wrong), first_wrong_correct=sum(r["correct"] for r in wrong))
         summary["layouts"].setdefault(layout, {})[str(limit)] = policies
-        # Compare lengths only when both policies reached the right conclusion.
-        pairs = [(fixed, indexed["adaptive"][key]) for key, fixed in indexed["fixed"].items()]
-        both = [(f, a) for f, a in pairs if f["correct"] and a["correct"]]
-        summary["paired"].setdefault(layout, {})[str(limit)] = {
-            "both_correct": len(both),
-            "only_fixed_correct": sum(f["correct"] and not a["correct"] for f, a in pairs),
-            "only_adaptive_correct": sum(a["correct"] and not f["correct"] for f, a in pairs),
-            "neither_correct": sum(not f["correct"] and not a["correct"] for f, a in pairs),
-            "adaptive_shorter_if_both_correct": sum(a["probes"] < f["probes"] for f, a in both),
-            "adaptive_longer_if_both_correct": sum(a["probes"] > f["probes"] for f, a in both),
-            "same_length_if_both_correct": sum(a["probes"] == f["probes"] for f, a in both),
-        }
+        summary["paired"].setdefault(layout, {})[str(limit)] = _paired(indexed, "fixed", "adaptive")
+        if "reserve" in strategies:
+            summary["reserve_vs_adaptive"].setdefault(layout, {})[str(limit)] = _paired(indexed, "adaptive", "reserve")
     return summary
 
 
@@ -179,24 +198,52 @@ def _markdown(summary):
     return "\n".join(lines)
 
 
-def run(out):
+def _reserve_markdown(summary):
+    lines = ["# Резерв последнего чтения для подтверждения диагноза", "",
+             "В режиме reserve последняя проверка получает приоритет, если её результат может дать "
+             "недостающее прямое свидетельство и исключить остальные версии. Фактический результат "
+             "проверяется так же, как в adaptive. До последнего шага выбор одинаков.", "",
+             "У четырёх дефектов один план Replay на схему. Первая версия указывает на core и ошибается "
+             "для трёх дефектов. При накопительных проверках нужны свидетельства по обе стороны границы "
+             "сбоя или отказ первого теста. Перекрёстная схема добавляет к накопительным тестам общий "
+             "отчёт по core и web. Он различает версии, но сам не подтверждает границу.", "",
+             "Перебраны все 24 порядка четырёх отчётов и 120 порядков пяти. В строках приведены "
+             "успехи среди всех запусков и отдельно при ошибочной первой версии. Чтения усреднены "
+             "по всем запускам строки. Ложное подтверждение означает диагноз с неверным компонентом. "
+             "Опыт с точными прогнозами и полными журналами не измеряет качество модели.", "",
+             "| Схема | Лимит | Порядок | Успехи | При ошибочной первой версии | Ложные подтверждения | Чтений |",
+             "| --- | ---: | --- | ---: | ---: | ---: | ---: |"]
+    names = {"independent": "Независимая", "cumulative": "Накопительная", "cross": "Перекрёстная"}
+    for layout, limits in summary["layouts"].items():
+        for limit, policies in limits.items():
+            for policy, stats in policies.items():
+                mean = f'{stats["mean_probes"]:.4f}'.replace(".", ",")
+                lines.append(f'| {names[layout]} | {limit} | {policy} | {stats["correct"]}/{stats["runs"]} | '
+                             f'{stats["first_wrong_correct"]}/{stats["first_wrong_runs"]} | '
+                             f'{stats["false_confirmations"]} | {mean} |')
+    return "\n".join(lines) + "\n"
+
+
+def run(out, *, reserve=False):
     out.mkdir(parents=True)
     rows = []
-    plans = {layout: _plan(layout) for layout in LAYOUTS}
+    layouts = (*LAYOUTS, "cross") if reserve else LAYOUTS
+    strategies = (*POLICIES, "reserve") if reserve else POLICIES
+    plans = {layout: _plan(layout) for layout in layouts}
     with tempfile.TemporaryDirectory() as work, gzip.open(out / "traces.jsonl.gz", "wt", encoding="utf-8") as stream:
         for number, defect in enumerate(COMPONENTS, 1):
             root = Path(work) / str(number)
             revision = _incident(root, defect)
-            for layout, plan in plans.items():
+            for attempt, (layout, plan) in enumerate(plans.items(), 1):
                 sources, evidence = _record(root / layout, revision, layout)
                 scope = {"repository": "local/probe-study", "sha": revision.sha, "run": number,
-                         "attempt": LAYOUTS.index(layout) + 1}
-                edges = [list(pair) for pair in itertools.pairwise(COMPONENTS)] if layout == "cumulative" else []
-                for index, order in enumerate(itertools.permutations(COMPONENTS), 1):
+                         "attempt": attempt}
+                edges = [list(pair) for pair in itertools.pairwise(COMPONENTS)] if layout != "independent" else []
+                for index, order in enumerate(itertools.permutations(sources), 1):
                     spec = {"version": 1, "scope": scope, "order": edges, "transfers": [],
                             "sources": {c: sources[c] for c in order}}
                     graph = IncidentGraph(spec, revision, evidence)
-                    for limit, policy in itertools.product(LIMITS, POLICIES):
+                    for limit, policy in itertools.product(LIMITS, strategies):
                         report = _trial(revision, evidence, graph, plan, policy, limit)
                         diagnosis = report["diagnosis"] or {}
                         location = diagnosis.get("location")
@@ -207,24 +254,28 @@ def run(out):
                                "status": report["status"], "location": location, "confirmed": confirmed,
                                "correct": confirmed and location == defect, "probes": len(trace), "path": " ".join(trace),
                                "trace_line": len(rows) + 1}
+                        if reserve:
+                            row["first_wrong"] = plan["hypotheses"][0]["location"] != defect
                         stream.write(json.dumps(report, separators=(",", ":")) + "\n")
                         rows.append(row)
     with (out / "results.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    summary = _summarize(rows)
+    summary = _summarize(rows, layouts, strategies)
     write_json(out / "summary.json", summary)
-    (out / "summary.md").write_text(_markdown(summary), encoding="utf-8")
+    markdown = _reserve_markdown if reserve else _markdown
+    (out / "summary.md").write_text(markdown(summary), encoding="utf-8")
     return summary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new results directory")
+    parser.add_argument("--reserve", action="store_true", help="compare all three policies and include a cross-check")
     args = parser.parse_args()
     try:
-        print(json.dumps(run(args.out), indent=2))
+        print(json.dumps(run(args.out, reserve=args.reserve), indent=2))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
