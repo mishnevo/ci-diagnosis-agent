@@ -84,3 +84,30 @@ def test_changed_evidence_does_not_count_as_a_negative_test(tmp_path):
                                 revision, evidence)
     with pytest.raises(ValueError, match="trace is invalid"):
         study._trial(revision, evidence, graph, study._plan("independent"), "fixed", 2)
+
+
+def test_reserve_experiment_controls_and_trace(tmp_path):
+    out = tmp_path / "reserve"
+    summary = study.run(out, reserve=True)
+    assert summary["series"] == "synthetic_reserve"
+    assert summary["runs"] == 4 * (24 + 24 + 120) * 2 * 3
+    for layout in ("cumulative", "independent"):
+        for stats in summary["layouts"][layout].values():
+            assert stats["reserve"] == stats["adaptive"]
+    short = summary["layouts"]["cross"]["2"]
+    assert [short[k]["correct"] for k in ("fixed", "adaptive", "reserve")] == [122, 160, 240]
+    assert short["reserve"]["first_wrong_runs"] == 360
+    assert short["reserve"]["first_wrong_correct"] == 120
+    assert all(not stats["false_confirmations"] for limits in summary["layouts"].values()
+               for group in limits.values() for stats in group.values())
+    paired = summary["reserve_vs_adaptive"]["cross"]["2"]
+    assert paired["only_reserve_correct"] == 80 and paired["only_adaptive_correct"] == 0
+    assert summary["reserve_vs_adaptive"]["cross"]["4"]["both_correct"] == 480
+    assert "120/360" in (out / "summary.md").read_text(encoding="utf-8")
+    with gzip.open(out / "traces.jsonl.gz", "rt") as traces:
+        report = next(r for r in map(json.loads, traces) if r["trace"][-1].get("reserve_candidates"))
+    assert check(report) == 2
+    assert report["trace"][0]["reserve_candidates"] == []
+    report["trace"][-1]["reserve_candidates"] = []
+    with pytest.raises(ValueError, match="incorrect reserve candidates"):
+        check(report)

@@ -8,6 +8,13 @@ from ci_agent.observations import write_json
 
 OUTCOMES = ("localized", "verified_repair", "useful_recommendation", "justified_refusal", "passed")
 RESOURCES = ("probes", "model_calls", "elapsed_seconds", "reported_tokens")
+DIMENSIONS = ("stage", "file", "symbol")
+
+
+def localization_counts(rows):
+    """Counts per attempt. Missing answers stay visible, inapplicable labels stay separate."""
+    return {name: dict(Counter(r["localization_" + name] for r in rows
+                               if r.get("localization_" + name) is not None)) for name in DIMENSIONS}
 
 
 def _csv_value(value):
@@ -47,7 +54,7 @@ def _mode(rows, cases):
         "evaluation_statuses": dict(Counter(row["evaluation_status"] or "unknown" for row in rows)),
         "provider_errors": statuses["provider_error"],
         "budget_errors": statuses["budget_exhausted"] + statuses["budget_exceeded"],
-        "metrics": _metrics(available),
+        "metrics": _metrics(available), "localization": localization_counts(available),
         "costs": {"known_runs": len(costs), "known_usd": sum(costs) if costs else None,
                   "total_usd": sum(costs) if costs and len(costs) == len(available) else None},
     }
@@ -104,6 +111,20 @@ def _markdown(summary):
     for mode, group in summary["modes"].items():
         scores = " | ".join(_rate(group["metrics"][key]) for key in OUTCOMES)
         lines.append(f'| {mode} | {group["supported_cases"]}/{summary["cases"]} | {scores} |')
+    if any(any(g["localization"].values()) for g in summary["modes"].values()):
+        lines += ["", "## Локализация по отдельным признакам", "",
+                  "В первой таблице сохранено строгое совпадение поля `location`. "
+                  "Здесь для каждого признака приведено число ответов в порядке "
+                  "«совпадение / ошибка / не указано / неприменимо». Учтены отдельные попытки "
+                  "с доступной оценкой диагноза. Содержимое правки не используется.", "",
+                  "| Режим | Этап | Файл | Параметр или символ |", "| --- | ---: | ---: | ---: |"]
+        for mode, group in summary["modes"].items():
+            cells = []
+            for name in DIMENSIONS:
+                counts = group["localization"][name]
+                cells.append(" / ".join(str(counts.get(k, 0)) for k in
+                             ("match", "mismatch", "missing", "not_applicable")) if counts else "—")
+            lines.append(f'| {mode} | ' + ' | '.join(cells) + ' |')
     lines += ["", "## Затраты и ошибки", "",
               "Средние значения рассчитаны с равным весом сценариев. Время внешней оценки исключено. "
               "Ошибки и исчерпание бюджета подсчитаны по запускам. "

@@ -11,14 +11,16 @@ from .observations import read_json, write_json
 from .open_investigation import Replay, investigate
 from .open_sources import Evidence, Revision, RunEvidence
 from .open_verify import Contract, Verifier
+from .selection import GRAPH_POLICIES
 
 
 def add_arguments(commands):
     p = commands.add_parser("investigate-open", help="investigate CI with general evidence tools and an optional verifier")
     p.add_argument("--project", type=Path, required=True, help="root of a local Git checkout")
-    p.add_argument("--policy", choices=("model", "adaptive", "fixed"), default="model",
-                   help="model selects tools (default), or rank the model's predictions on an incident graph")
-    p.add_argument("--graph", type=Path, help="operator-owned JSON graph for adaptive or fixed investigation")
+    p.add_argument("--policy", choices=("model", *GRAPH_POLICIES), default="model",
+                   help="model selects tools (default), or rank predictions on an incident graph. "
+                        "Experimental reserve prioritizes direct evidence on the last read")
+    p.add_argument("--graph", type=Path, help="operator-owned JSON graph for adaptive, fixed or reserve investigation")
     p.add_argument("--revision", default="HEAD", help="incident commit in that checkout")
     p.add_argument("--base", help="ancestor for comparison; defaults to the incident's first parent")
     p.add_argument("--symptom", default="", help="initial symptom or failed step")
@@ -45,7 +47,7 @@ def add_arguments(commands):
 
 def execute(args, *, verifier_type=Verifier):
     if (args.graph is None) != (args.policy == "model"):
-        raise ValueError("--graph is required only with --policy adaptive or fixed")
+        raise ValueError("--graph is required only with --policy adaptive, fixed or reserve")
     if bool(args.repo) != (args.run is not None) or (args.attempt is not None and args.run is None):
         raise ValueError("--run and --repo belong together; --attempt selects a run attempt")
     if args.run is not None and (args.log or args.artifact):

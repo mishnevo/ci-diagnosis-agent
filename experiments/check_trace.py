@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ci_agent.observations import read_json
 from ci_agent.open_plan import Explanation
-from ci_agent.selection import Fact, Probe, compare, select
+from ci_agent.selection import GRAPH_POLICIES, Fact, Probe, compare, select
 
 
 def _plans(plans, operations, forget=False):
@@ -30,7 +30,7 @@ def _plans(plans, operations, forget=False):
 
 def _replay(report):
     policy, graph = report["policy"], report["graph"]
-    if policy not in ("adaptive", "fixed"):
+    if policy not in GRAPH_POLICIES:
         raise ValueError("Unknown selection policy")
     operations, costs = graph["operations"], graph["costs"]
     if not isinstance(report["plans"], list) or not isinstance(report["trace"], list):
@@ -68,6 +68,8 @@ def _replay(report):
         decision = select(probes, active, facts, policy=policy,
                           remaining_seconds=seconds, remaining_probes=count)
         chosen = decision.chosen
+        if policy == "reserve" and step.get("reserve_candidates") != list(decision.reserve_candidates):
+            raise ValueError(f"Step {number}: incorrect reserve candidates")
         if chosen is None or chosen.probe.key != step["probe"]:
             raise ValueError(f"Step {number}: incorrect probe selection")
         if (step["scores"] != {c.probe.key: c.score for c in decision.candidates}

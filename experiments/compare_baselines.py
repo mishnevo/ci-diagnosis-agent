@@ -5,12 +5,14 @@ import json
 from ci_agent.action_policy import public
 from ci_agent.graph_sources import _inventory, _json, _Unknown
 from ci_agent.investigation import Unavailable
+from ci_agent.localization import validate_localization
 from ci_agent.open_sources import clean
 from ci_agent.transfer import FIELDS, diagnose_transfer, item_fact
 from examples.transfer.pipeline import filename
 
 
-START_FIELDS = ("sha", "symptom", "log", "diff", "requirement", "locations", "operations")
+_REQUIRED = ("sha", "symptom", "log", "diff", "requirement", "locations", "operations")
+START_FIELDS = (*_REQUIRED, "stages", "files")
 STAGES = {"producer": "produce", "publication": "publish", "consumer": "consume", "delivery": "receive"}
 
 
@@ -75,13 +77,20 @@ def rules(revision, evidence, start, budget):
     candidate = json.dumps({**config, field: artifact}, ensure_ascii=False, indent=2) + "\n"
     patch = "".join(difflib.unified_diff(original.splitlines(True), candidate.splitlines(True),
                                          fromfile="a/ci.json", tofile="b/ci.json"))
-    proposal = {"location": STAGES[role], "cause": diagnosis["key"], "patch": patch}
+    proposal = {"location": STAGES[role], "cause": diagnosis["key"], "patch": patch,
+                "localization": {"stage": STAGES[role], "file": "ci.json", "symbol": field}}
     return _report(revision, budget, "proposed", "Confirmed transfer rule", proposal=proposal, trace=result["trace"])
 
 
-def _valid(reply, locations):
+def _valid(reply, packet):
     if not isinstance(reply, dict):
         return False
+    if "reason" not in reply:
+        try:
+            validate_localization(reply, packet)
+        except ValueError:
+            return False
+        reply = {k: v for k, v in reply.items() if k != "localization"}
     limits = {"reason": 900, "cause": 900, "location": 512, "patch": 48000, "question": 900}
     if set(reply) not in ({"reason"}, {"location", "cause", "patch"}, {"location", "cause", "question"}):
         return False
@@ -92,8 +101,6 @@ def _valid(reply, locations):
             return False
     if "reason" in reply:
         return True
-    if reply["location"] not in locations:
-        return False
     if "question" in reply:
         return reply["question"].rstrip().endswith("?") and any(c.isalnum() for c in reply["question"])
     patch = reply["patch"]
@@ -103,14 +110,14 @@ def _valid(reply, locations):
 
 def oneshot(revision, start, adviser, budget):
     """B: send precisely one public packet. Invalid answers receive no repair turn."""
-    if start.get("sha") != revision.sha:
-        return _report(revision, budget, "invalid_input", "Start packet belongs to another revision")
-    packet = public({key: start[key] for key in START_FIELDS})
+    if start.get("sha") != revision.sha or not all(k in start for k in _REQUIRED):
+        return _report(revision, budget, "invalid_input", "Incomplete packet or wrong revision")
+    packet = public({key: value for key, value in start.items() if key in START_FIELDS})
     reply, event = adviser.ask("oneshot", packet, budget)
     if event["status"] != "received":
         status = "budget_exhausted" if event["status"] == "budget_exceeded" else event["status"]
         return _report(revision, budget, status, "No usable one-shot response", event=event)
-    if not _valid(reply, packet["locations"]):
+    if not _valid(reply, packet):
         return _report(revision, budget, "invalid_response", "Invalid one-shot proposal", event=event)
     if "patch" in reply:
         reply = {**reply, "patch": reply["patch"].rstrip("\n") + "\n"}

@@ -47,6 +47,8 @@ def test_matrix_freezes_inputs_before_independent_assessment(tmp_path, runner, m
     summary = read_json(out / "summary.json")
     assert summary["cases"] == 1 and summary["runs"] == 16
     assert summary["pairs"]["C/D"]["paired_runs"] == 2
+    for group in summary["modes"].values():
+        assert group["localization"] == {key: {"match": 2} for key in ("stage", "file", "symbol")}
     assert manifest["settings_sha256"] == compare.digest(manifest["settings"])
     with (out / "results.csv").open(newline="") as stream:
         rows = list(csv.DictReader(stream))
@@ -59,6 +61,9 @@ def test_matrix_freezes_inputs_before_independent_assessment(tmp_path, runner, m
             assert compare.check_trace.check(record) == record["investigation"]["replayed_probes"]
         assert record["run"]["mode"] == row["mode"]
         assert row["passed"] == "True" and record["evaluation"]["checks"]["consume"] == "passed"
+        assert row["localization_symbol"] == row["localization_file"] == row["localization_stage"] == "match"
+        assert record["proposal"]["localization"] == {"file": "ci.json", "stage": "consume",
+                                                      "symbol": "consume_name"}
         assert not row["reported_tokens"] and not row["cost_usd"]
         assert record["run"]["verification_runs"] == int(row["mode"] not in ("A", "B", "D-no-precheck"))
         assert record["proposal"]["sha"] == row["sha"] == seen[0]

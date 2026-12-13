@@ -7,7 +7,9 @@ from .edit_scope import UnsupportedEdit
 from .graph_investigation import diagnose, observe_fact
 from .graph_sources import FactReader
 from .investigation import Unavailable
+from .localization import validate_localization
 from .open_sources import clean, excerpt, observe
+from .selection import GRAPH_POLICIES
 
 
 class Replay:
@@ -87,9 +89,9 @@ def _findings(versions, result):
 
 def investigate(revision, source, adviser, budget, verifier=None, symptom="", *, policy="model", graph=None,
                 comparison=None, ablation=None):
-    if (policy not in ("model", "adaptive", "fixed") or (policy != "model" and graph is None)
+    if (policy not in ("model", *GRAPH_POLICIES) or (policy != "model" and graph is None)
             or (policy == "model" and graph is not None and comparison is None)):
-        raise ValueError("Choose model without a graph, or adaptive/fixed with a graph")
+        raise ValueError("Choose model without a graph, or adaptive/fixed/reserve with a graph")
     if ablation is not None and (comparison is None or policy != "adaptive"
                                  or ablation not in ("graph", "memory", "precheck")):
         raise ValueError("An ablation requires a controlled adaptive comparison")
@@ -229,16 +231,15 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
             if kind not in ("diagnose", "propose") and not (response and kind in ("retry", "clarify")):
                 raise ValueError("Choose a supported action for the current objective")
             finding = supported(reply, observations, limit=24 if planned or comparison is not None else 12)
-            if comparison is not None and not planned:
-                if reply.get("location") not in comparison["locations"]:
-                    raise ValueError("Include an exact location from incident.comparison.locations")
-                finding["location"] = reply["location"]
             cited = finding
             if planned and not budget.retries:
                 required = {ref["id"] for ref in result["diagnosis"]["evidence"]}
                 if not required <= {ref["id"] for ref in finding["evidence"]}:
                     raise ValueError("Cite every required observation in incident.confirmed.evidence")
-                finding = result["diagnosis"]
+                finding = context["confirmed"]
+            if comparison is not None:
+                details = validate_localization(reply, comparison, confirmed=finding.get("location"))
+                finding = {**finding, **details}
             if response:
                 action, reason = action_policy.choose(
                     response, kind=kind, target=contract.target, original=logs["@original/" + contract.target],

@@ -11,6 +11,11 @@ on:
         options:
           - transfer
           - transfer-java-refund
+          - java-refund-clarify
+      max_usd:
+        description: 'Total estimated USD limit for this series at the recorded peak rate (positive decimal)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -45,6 +50,7 @@ jobs:
         env:
           CI_AGENT_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SERIES: ${{ inputs.series }}
+          MAX_USD: ${{ inputs.max_usd }}
         run: |
           if [[ -z "$CI_AGENT_API_KEY" ]]; then
             echo "::error::Set the DEEPSEEK_API_KEY repository secret before starting the pilot."
@@ -55,13 +61,24 @@ jobs:
           case "$SERIES" in
             transfer) cases=(03) ;;
             transfer-java-refund) cases=(03 05 06) ;;
+            java-refund-clarify) cases=(05 06 07) ;;
             *) exit 2 ;;
           esac
           python -m experiments.compare --short-pilot --provider chat-completions \
-            --cases "${cases[@]}" --out results/deepseek "${options[@]}"
+            --max-usd "$MAX_USD" --cases "${cases[@]}" --out results/deepseek "${options[@]}"
       - name: Publish measured outcomes
         if: ${{ !cancelled() && hashFiles('results/deepseek/summary.md') != '' }}
-        run: cat results/deepseek/summary.md >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          cat results/deepseek/summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [[ -f results/deepseek/receipt.json ]]; then
+            python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          from ci_agent.observations import read_json
+          from experiments.short_pilot import receipt_summary
+
+          print(receipt_summary(read_json(Path("results/deepseek/receipt.json"))))
+          PY
+          fi
       - name: Keep the protocol for independent review
         if: ${{ !cancelled() && hashFiles('results/deepseek/manifest.json') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

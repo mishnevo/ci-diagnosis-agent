@@ -95,7 +95,8 @@ def prepare(folder, case, *, replay, image=None):
     packet = public({"sha": revision.sha, "symptom": spec["failure"], "log": target["_full_output"][:3500],
                      "diff": diff.decode()[:6000], "requirement": contract.response["requirement"],
                      "locations": list(dict.fromkeys([*graph.sources, *revision.entries])),
-                     "operations": graph.operations})
+                     "stages": [k for k, v in graph.sources.items() if v["kind"] == "log"],
+                     "files": list(revision.entries), "operations": graph.operations})
     write_json(folder / "start.json", packet)
     return {"case": case, "family": family, "sha": revision.sha, "start_sha256": digest(packet),
             "inputs_sha256": input_digest(folder), "image": capture.image,

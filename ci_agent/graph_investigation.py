@@ -152,5 +152,7 @@ def diagnose(graph, reader, adviser, budget, result):
                                           "tokens": budget.max_tokens - budget.charged_tokens,
                                           "model_calls": budget.max_model_calls - budget.model_calls},
                       "observation": refs[key], "fact": asdict(facts[key])})
+        if result["policy"] == "reserve":
+            trace[-1]["reserve_candidates"] = list(decision.reserve_candidates)
         if facts[key].value is None and facts[key].detail == "API budget exhausted":
             return [], "budget_exhausted", facts[key].detail

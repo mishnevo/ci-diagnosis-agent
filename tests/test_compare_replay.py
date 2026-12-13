@@ -75,8 +75,10 @@ def test_recorded_actions_and_plans_use_the_public_junit_checks(tmp_path, family
         action_money.prepare(tmp_path, ambiguous=family == "ambiguous")
     bundle = scripts(tmp_path, family)
     plans = _check_transcripts(bundle, path, path, line)
-    assert [{k: v for k, v in turn.items() if k != "location"} for turn in bundle["C"]] == read_json(
-        tmp_path / "replay.json")
+    symbol = {"archive": "format", "java": "release"}.get(family, "settle")
+    assert bundle["B"][0]["localization"] == {"file": path, "symbol": symbol}
+    original = [{k: v for k, v in turn.items() if k not in ("location", "localization")} for turn in bundle["C"]]
+    assert original == read_json(tmp_path / "replay.json")
     contract = read_json(tmp_path / "contract.json")
     checks = {c["name"]: {"op": "passed", "source": c["name"], "item": c["junit"]["tests"][0]}
               for c in contract["checks"]}

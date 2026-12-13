@@ -21,7 +21,7 @@ from .compare_calibration import apply_costs, calibrate
 from .compare_cases import digest, input_digest
 from .compare_cost import accounting, validate_tariff
 from .compare_replay import ScriptedReplay
-from .compare_summary import OUTCOMES, write_summary
+from .compare_summary import DIMENSIONS, OUTCOMES, write_summary
 from .open_transfer import _git
 
 MODES = ("A", "B", "C", "D", "D-fixed", "D-no-graph", "D-no-memory", "D-no-precheck")
@@ -42,6 +42,8 @@ def _proposal(report, sha):
         return report["proposal"]
     finding = report.get("diagnosis") or {}
     proposal = {"sha": sha, "location": finding.get("location"), "cause": finding.get("cause")}
+    if "localization" in finding:
+        proposal["localization"] = finding["localization"]
     if report["status"] in ("verified_repair", "recommendation"):
         proposal["patch"] = report["attempts"][-1]["patch"]
     elif report["status"] == "proposed":
@@ -101,7 +103,8 @@ def _settings(args, live, calibration):
     model = live.model if live else "replay" if args.provider == "replay" else None
     if tariff and tariff["model"] != model:
         raise ValueError("Tariff model does not match the selected model")
-    return {"version": 2, "series": "development", "code": _version(), "provider": args.provider,
+    return {"version": 3, "series": "development", "code": _version(), "provider": args.provider,
+            "max_usd": args.max_usd,
             "short_pilot": args.short_pilot, "seed": args.seed,
             "order": short_pilot.schedule(args.cases, args.modes, args.repeats, args.seed),
             "reference_rates": short_pilot.RATES if args.short_pilot and live else None,
@@ -137,6 +140,11 @@ def _collect(out, case, mode, repeat, settings, live, turns, calibration, positi
     plans = [plan["hypotheses"] for plan in report.get("plans", [])]
     usage = report.get("usage", {})
     events = report.get("events", [])
+    # A refusal by the shared spending limit censors this trial. Per-trial
+    # resource exhaustion remains a measurable outcome of the strategy.
+    if events and events[-1].get("scope") == "series" and events[-1]["status"] == "budget_exhausted":
+        supported = False
+        report["reason"] = events[-1]["reason"]
     http_status = next((e["http_status"] for e in events if "http_status" in e), None)
     low, high = short_pilot.estimate(events) if settings["reference_rates"] else (None, None)
     row = {"case": case["case"], "family": case["family"], "mode": mode, "repeat": repeat, "sha": case["sha"],
@@ -168,11 +176,14 @@ def _score(task):
         try:
             if input_digest(folder) != case["inputs_sha256"]:
                 raise ValueError("Frozen inputs changed before assessment")
-            grade = evaluate(folder, answer_key(row["case"], case["sha"]), raw["proposal"], image=case["image"])
+            grade = evaluate(folder, answer_key(row["case"], case["sha"]), raw["proposal"],
+                             image=case["image"], packet=read_json(folder / "start.json"))
         except (ValueError, OSError) as exc:
             grade = {"status": "evaluation_unavailable", "available": False, "reason": type(exc).__name__}
     row.update(evaluation_status=grade["status"], evaluation_seconds=round(perf_counter() - started, 4))
     row.update({name: grade.get(name) if grade["available"] or name == "localized" else None for name in OUTCOMES})
+    for field in DIMENSIONS:
+        row["localization_" + field] = grade.get("localization", {}).get(field)
     write_json(path, {**raw, "run": row, "evaluation": grade})
     return row
 
@@ -183,7 +194,7 @@ def run(args):
     live = None
     if args.provider == "chat-completions" and set(args.modes) != {"A"}:
         try:
-            live = short_pilot.transport() if args.short_pilot else ChatCompletions.configured()
+            live = short_pilot.transport(args.max_usd) if args.short_pilot else ChatCompletions.configured()
         except ValueError:
             pass  # Persist explicit provider_unavailable rows even when no model is configured.
     cases, turns, development = {}, {}, []
@@ -213,6 +224,9 @@ def run(args):
         tasks.append((out, row, cases[key]))
         if args.short_pilot and row["http_status"] in (401, 402, 403, 429):
             stopped = f'Series stopped after HTTP {row["http_status"]}'
+            live.stopped = stopped
+        elif args.short_pilot and live and live.stopped:
+            stopped = live.stopped
         print(key, mode, repeat, row["status"], flush=True)
     if live and args.short_pilot:
         live.api_key = None
@@ -220,8 +234,11 @@ def run(args):
         rows = list(pool.map(_score, tasks))
     summary = write_summary(out, sorted(rows, key=lambda r: (r["repeat"], r["case"], args.modes.index(r["mode"]))))
     if args.short_pilot:
-        write_json(out / "receipt.json", short_pilot.receipt(rows, args.provider))
+        write_json(out / "receipt.json", short_pilot.receipt(rows, args.provider, live))
     print(f'{summary["runs"]} runs on {summary["cases"]} development cases. See {out / "summary.md"}')
+    if stopped:
+        print(stopped)
+        return 1
     return int(any(row["status"] in {"execution_error", "input_unavailable", "provider_unavailable", "provider_error",
                                      "verification_unavailable", "not_reproduced", "calibration_unavailable"}
                    or row["evaluation_status"] in {"evaluation_unavailable", "not_reproduced"} for row in rows))
@@ -238,6 +255,8 @@ def main(argv=None):
                         "With --provider chat-completions use the fixed DeepSeek endpoint and lower limits")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--provider", choices=("replay", "chat-completions"), default="replay")
+    parser.add_argument("--max-usd", type=short_pilot.usd_limit,
+                        help="required estimated spending limit across all calls in a paid short pilot")
     parser.add_argument("--tariff", type=Path, help="frozen USD tariff JSON for this model")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--calibration", type=Path, help="reuse a frozen calibration JSON")
@@ -252,6 +271,11 @@ def main(argv=None):
     else:
         args.cases = args.cases or list(compare_cases.CASES)
         args.modes = args.modes or list(MODES)
+    paid_pilot = args.short_pilot and args.provider == "chat-completions" and set(args.modes) != {"A"}
+    if paid_pilot and args.max_usd is None:
+        parser.error("Set --max-usd for a paid short pilot")
+    if args.max_usd is not None and not paid_pilot:
+        parser.error("--max-usd applies only to a short pilot with a live model")
     if min(args.repeats, args.samples) < 1:
         parser.error("Use positive repeat and sample counts")
     if any(len(set(keys)) != len(keys) for keys in (args.cases, args.modes)):
