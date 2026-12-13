@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "source": {"historical": 10, "bench": 20},
+  "category": {"C1": 12, "C2": 4, "C3": 4, "C4": 4, "C5": 6},
+  "development": {
+    "repositories": ["https://github.com/mishnevo/ci-diagnosis-agent", "local/transfer", "local/project", "local/probe-study"],
+    "projects": ["ci-diagnosis-agent", "python-limit", "java-maven", "artifact-transfer", "transfer", "refunds", "archive", "money", "java", "probe_study"],
+    "families": [
+      "transfer", "artifact-transfer", "jar", "archive", "java", "money", "ambiguous",
+      "transient", "persistent", "compound", "denied", "no_signal", "no_budget",
+      "bad-host", "bad-rules", "bad-jar", "bad-release", "strict-limit", "one-503",
+      "persistent-503", "unbraced-if", "misspelled-argument", "missing-cap", "rename-function",
+      "different_failure", "skip", "marker", "insensitive", "substitution", "checkstyle",
+      "two_causes", "release_version_drift"
+    ],
+    "revisions": {
+      "demo/code-boundary": "0c1e81f6ab0a2a7585510128081a72d4025e938a",
+      "demo/service-address": "af397fae71ae2d37086e9f7354c77b90fd0058a0",
+      "verification/two_causes": "c9cf1ecd4d6bcee7a1971fa94a3d9d5428e0337f",
+      "service/transient": "e7ee9bbbcdabfa135ef5cca377238b0d2d4e8044",
+      "service/compound": "e231efa7fabd09e10ac61e6db5d6dd77592510a7",
+      "probe_study/core": "6dce111cafc7c1d0f75ed5457464ddd772670d83",
+      "probe_study/workers": "b2b5b45012b515c793fd7f78a96e30a23006dc23",
+      "probe_study/web": "d9ce46efd5b3c9c8adac53343c90a328daa1284e",
+      "probe_study/docs": "c1db138ebfc3ff1635842878fb9601bb551dad5f",
+      "T8/01": "fd37080181ac018c773f5ee5a0ef7b5cab24726e",
+      "T8/02": "45fd04f6f78ce9e68b802fcad2c48ed3853b0118",
+      "T8/03": "6499705a43f9fc6e528f502c45d80d93e2c5b548",
+      "T8/04": "1c9af0954b83591177f27709679de835e4cd6d10",
+      "T8/05": "ecb3bbb13b2b4320b00f26f76f585aee81d0e003",
+      "T8/06": "2b62d702cc6180069c3aa66f6a7acc57dbd46387",
+      "T8/07": "2b62d702cc6180069c3aa66f6a7acc57dbd46387"
+    }
+  }
+}

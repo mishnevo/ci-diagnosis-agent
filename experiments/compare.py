@@ -16,7 +16,7 @@ from ci_agent.open_investigation import investigate
 from ci_agent.open_sources import Evidence, Revision
 from ci_agent.open_verify import Contract, Verifier
 
-from . import check_trace, compare_baselines, compare_cases
+from . import check_trace, compare_baselines, compare_cases, short_pilot
 from .compare_calibration import apply_costs, calibrate
 from .compare_cases import digest, input_digest
 from .compare_cost import accounting, validate_tariff
@@ -51,7 +51,7 @@ def _proposal(report, sha):
     return proposal
 
 
-def _attempt(folder, work, case, mode, transport, calibration):
+def _attempt(folder, work, case, mode, transport, calibration, limits):
     """The strategy sees the public input and one transport, never an evaluator or answer key."""
     if input_digest(folder) != case["inputs_sha256"]:
         raise ValueError("The frozen incident inputs changed")
@@ -63,10 +63,10 @@ def _attempt(folder, work, case, mode, transport, calibration):
         raise ValueError("Unexpected incident revision or start packet")
     source = Evidence(sorted((folder / "logs").iterdir()))
     if mode == "A":
-        return compare_baselines.rules(revision, source, start, Budget(**LIMITS))
+        return compare_baselines.rules(revision, source, start, Budget(**limits))
     adviser = Adviser(transport)
     if mode == "B":
-        return compare_baselines.oneshot(revision, start, adviser, Budget(**LIMITS))
+        return compare_baselines.oneshot(revision, start, adviser, Budget(**limits))
     graph = IncidentGraph(read_json(folder / "graph.json"), revision, source)
     try:
         apply_costs(graph, calibration)
@@ -75,7 +75,7 @@ def _attempt(folder, work, case, mode, transport, calibration):
     verifier = _SharedBaseline(revision, Contract(folder / "contract.json"), work / "snapshot", case["image"])
     verifier.recording = folder / "baseline.json"
     policy = {"C": "model", "D-fixed": "fixed"}.get(mode, "adaptive")
-    report = investigate(revision, source, adviser, Budget(**LIMITS), verifier, start["symptom"],
+    report = investigate(revision, source, adviser, Budget(**limits), verifier, start["symptom"],
                          policy=policy, graph=graph, comparison=start,
                          ablation=mode.removeprefix("D-no-") if mode.startswith("D-no-") else None)
     if mode.startswith("D"):
@@ -101,16 +101,20 @@ def _settings(args, live, calibration):
     model = live.model if live else "replay" if args.provider == "replay" else None
     if tariff and tariff["model"] != model:
         raise ValueError("Tariff model does not match the selected model")
-    return {"version": 1, "series": "development", "code": _version(), "provider": args.provider,
+    return {"version": 2, "series": "development", "code": _version(), "provider": args.provider,
+            "short_pilot": args.short_pilot, "seed": args.seed,
+            "order": short_pilot.schedule(args.cases, args.modes, args.repeats, args.seed),
+            "reference_rates": short_pilot.RATES if args.short_pilot and live else None,
             "model": model, "provider_host": urlsplit(live.url).hostname if live else None,
             "parameters": {"format": "json_object", "thinking": "disabled" if live and live.deepseek else "default",
                            "temperature": "provider_default", "max_output_tokens": COMPARISON_OUTPUT_LIMIT},
-            "limits": LIMITS, "prompts_sha256": digest([PROMPTS, RESPONSE_PROMPT, LOCATION_PROMPT]),
+            "limits": short_pilot.LIMITS if args.short_pilot else LIMITS,
+            "prompts_sha256": digest([PROMPTS, RESPONSE_PROMPT, LOCATION_PROMPT]),
             "modes": args.modes, "repeats": args.repeats, "tariff": tariff,
             "calibration_sha256": digest(calibration)}
 
 
-def _collect(out, case, mode, repeat, settings, live, turns, calibration):
+def _collect(out, case, mode, repeat, settings, live, turns, calibration, position, stopped):
     provider = "rules" if mode == "A" else settings["provider"]
     model = None if mode == "A" else settings["model"]
     folder = out / "inputs" / case["case"]
@@ -118,12 +122,12 @@ def _collect(out, case, mode, repeat, settings, live, turns, calibration):
     try:
         if case.get("unavailable"):
             report = {"status": "input_unavailable", "reason": case["unavailable"]}
-        elif provider == "chat-completions" and live is None:
-            report = {"status": "provider_unavailable", "reason": "Missing or invalid model configuration"}
+        elif provider == "chat-completions" and (live is None or stopped):
+            report = {"status": "provider_unavailable", "reason": stopped or "Missing or invalid model configuration"}
         else:
             transport = ScriptedReplay(turns[mode[0]]) if provider == "replay" else live
             with tempfile.TemporaryDirectory(prefix="ci-comparison-") as work:
-                report = _attempt(folder, Path(work), case, mode, transport, calibration)
+                report = _attempt(folder, Path(work), case, mode, transport, calibration, settings["limits"])
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         # Keep the entire matrix, fail the CLI afterwards. Never print an API response.
         report = {"status": "execution_error", "reason": type(exc).__name__}
@@ -132,14 +136,18 @@ def _collect(out, case, mode, repeat, settings, live, turns, calibration):
                                "calibration_unavailable"}
     plans = [plan["hypotheses"] for plan in report.get("plans", [])]
     usage = report.get("usage", {})
+    events = report.get("events", [])
+    http_status = next((e["http_status"] for e in events if "http_status" in e), None)
+    low, high = short_pilot.estimate(events) if settings["reference_rates"] else (None, None)
     row = {"case": case["case"], "family": case["family"], "mode": mode, "repeat": repeat, "sha": case["sha"],
+           "position": position, "http_status": http_status, "estimated_low_usd": low, "estimated_high_usd": high,
            "start_sha256": case["start_sha256"], "settings_sha256": digest(settings),
            "plans_sha256": digest(plans) if plans else None,
            "code_commit": settings["code"]["commit"], "provider": provider, "model": model,
            "supported": supported, "status": status, "reason": report.get("reason") or status,
            **{k: usage.get(k) for k in ("elapsed_seconds", "probes", "model_calls", "api_calls",
                                         "verification_runs", "charged_tokens")},
-           **accounting(report.get("events", []), model, settings["tariff"]), "report": path.as_posix()}
+           **accounting(events, model, settings["tariff"]), "report": path.as_posix()}
     (out / path).parent.mkdir(parents=True, exist_ok=True)
     write_json(out / path, {"run": row, "investigation": report, "proposal": _proposal(report, case["sha"])})
     return row
@@ -175,7 +183,7 @@ def run(args):
     live = None
     if args.provider == "chat-completions" and set(args.modes) != {"A"}:
         try:
-            live = ChatCompletions.configured()
+            live = short_pilot.transport() if args.short_pilot else ChatCompletions.configured()
         except ValueError:
             pass  # Persist explicit provider_unavailable rows even when no model is configured.
     cases, turns, development = {}, {}, []
@@ -198,16 +206,21 @@ def run(args):
     write_json(out / "calibration.json", calibration)
     write_json(out / "manifest.json", {"settings": settings, "settings_sha256": digest(settings),
                                        "cases": [cases[k] for k in args.cases]})
-    tasks = []
-    for repeat in range(1, args.repeats + 1):
-        for key in args.cases:
-            for mode in args.modes:
-                row = _collect(out, cases[key], mode, repeat, settings, live, turns[key], calibration)
-                tasks.append((out, row, cases[key]))
-                print(key, mode, repeat, row["status"], flush=True)
+    tasks, stopped = [], None
+    for position, trial in enumerate(settings["order"], 1):
+        key, mode, repeat = trial["case"], trial["mode"], trial["repeat"]
+        row = _collect(out, cases[key], mode, repeat, settings, live, turns[key], calibration, position, stopped)
+        tasks.append((out, row, cases[key]))
+        if args.short_pilot and row["http_status"] in (401, 402, 403, 429):
+            stopped = f'Series stopped after HTTP {row["http_status"]}'
+        print(key, mode, repeat, row["status"], flush=True)
+    if live and args.short_pilot:
+        live.api_key = None
     with ProcessPoolExecutor(max_workers=2) as pool:
         rows = list(pool.map(_score, tasks))
-    summary = write_summary(out, rows)
+    summary = write_summary(out, sorted(rows, key=lambda r: (r["repeat"], r["case"], args.modes.index(r["mode"]))))
+    if args.short_pilot:
+        write_json(out / "receipt.json", short_pilot.receipt(rows, args.provider))
     print(f'{summary["runs"]} runs on {summary["cases"]} development cases. See {out / "summary.md"}')
     return int(any(row["status"] in {"execution_error", "input_unavailable", "provider_unavailable", "provider_error",
                                      "verification_unavailable", "not_reproduced", "calibration_unavailable"}
@@ -218,14 +231,27 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory for the series")
     parser.add_argument("--image", help="local verification image, otherwise Bubblewrap")
-    parser.add_argument("--cases", nargs="+", choices=compare_cases.CASES, default=list(compare_cases.CASES))
-    parser.add_argument("--modes", nargs="+", choices=MODES, default=list(MODES))
+    parser.add_argument("--cases", nargs="+", choices=compare_cases.CASES)
+    parser.add_argument("--modes", nargs="+", choices=MODES)
+    parser.add_argument("--seed", type=int, help="shuffle attempts within each repeat using this seed")
+    parser.add_argument("--short-pilot", action="store_true", help="one pass, A-D, up to three cases. "
+                        "With --provider chat-completions use the fixed DeepSeek endpoint and lower limits")
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--provider", choices=("replay", "chat-completions"), default="replay")
     parser.add_argument("--tariff", type=Path, help="frozen USD tariff JSON for this model")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--calibration", type=Path, help="reuse a frozen calibration JSON")
     args = parser.parse_args(argv)
+    if args.short_pilot:
+        args.cases = args.cases or ["03"]
+        args.modes = args.modes or list("ABCD")
+        if len(args.cases) > 3 or args.repeats != 1 or not set(args.modes) <= set("ABCD"):
+            parser.error("A short pilot accepts one repeat of A-D on at most three cases")
+        if args.seed is None:
+            args.seed = short_pilot.SEED
+    else:
+        args.cases = args.cases or list(compare_cases.CASES)
+        args.modes = args.modes or list(MODES)
     if min(args.repeats, args.samples) < 1:
         parser.error("Use positive repeat and sample counts")
     if any(len(set(keys)) != len(keys) for keys in (args.cases, args.modes)):
