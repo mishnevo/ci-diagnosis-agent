@@ -55,8 +55,13 @@ def _source(spec, remote, evidence):
     else:
         permitted.add("items")
     if kind == "log":
-        permitted.add("stage")
+        permitted.update(("stage", "signals"))
         _label(spec.get("stage"))
+        signals = spec.get("signals", [])
+        if not isinstance(signals, list) or len(signals) > 16:
+            raise ValueError("Expected bounded log signals")
+        for signal in signals:
+            _label(signal)
     if set(spec) - permitted or not isinstance(spec.get("items", []), list):
         raise ValueError("Invalid inventory or test report source")
     internal = kind == "log" and name.startswith("@original/")
@@ -126,6 +131,8 @@ class IncidentGraph:
         # The operator's source order breaks ties. The model cannot reorder or price a probe.
         for label, source in self.sources.items():
             seconds = source.get("seconds", 1)
+            for index, signal in enumerate(source.get("signals", [])):
+                self._add(f"mentions:{label}:{index}", seconds, op="mentions", source=label, item=signal)
             if label in items:
                 for item in sorted(items[label]):
                     self._add(f"contains:{label}:{item}", seconds, op="contains", source=label, item=item)

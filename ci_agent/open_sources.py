@@ -14,12 +14,24 @@ MAX_BLOB = 8 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
 
 
+_CREDENTIAL = re.compile(
+    r"(?i)(?:\b(?:github_pat_[a-z0-9_]{20,}|gh[pours]_[a-z0-9]{20,}|sk-[a-z0-9_-]{18,})\b"
+    r"|(?<=://)[^/\s:@]+:[^/\s@]+(?=@))")
+_ASSIGNMENT = re.compile(
+    r"""(?ix)(\b(?:[a-z0-9_]*_)?(?:token|secret|password|api[_-]?key|access[_-]?key|client[_-]?secret)"""
+    r"""["']?[ \t]*[:=][ \t]*)(?:\[redacted\]|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)""")
+_SIGNED_URL = re.compile(r"(?i)([?&](?:sig|signature|x-amz-signature|x-amz-security-token|access_token)=)[^&\s]+")
+
+
 def clean(text):
     for key in ("CI_AGENT_API_KEY", "GH_TOKEN", "GITHUB_TOKEN"):
         value = os.getenv(key)
         if value:
             text = text.replace(value, "[redacted]")
-    return re.sub(r"(?i)(authorization:\s*(?:bearer|basic)\s+)\S+", r"\1[redacted]", text)
+    text = re.sub(r"(?i)(authorization:\s*(?:bearer|basic)\s+)\S+", r"\1[redacted]", text)
+    text = _CREDENTIAL.sub("[redacted]", text)
+    text = _ASSIGNMENT.sub(r"\1[redacted]", text)
+    return _SIGNED_URL.sub(r"\1[redacted]", text)
 
 
 def relative(name):
@@ -128,9 +140,12 @@ class Revision:
 
 
 class Evidence:
-    def __init__(self, logs=(), artifacts=()):
+    def __init__(self, logs=(), artifacts=(), *, inventories=()):
         self.logs = self.named(logs)
         self.archives = self.named(artifacts)
+        self.inventories = self.named(inventories)
+        if self.archives.keys() & self.inventories.keys():
+            raise ValueError("Ambiguous artifact name")
         self.context = {"logs": list(self.logs)}
 
     @staticmethod
@@ -157,7 +172,7 @@ class Evidence:
         return self.read(self.logs[name])
 
     def names(self):
-        return sorted(self.archives)
+        return sorted([*self.archives, *self.inventories])
 
     def archive(self, name):
         if name not in self.archives:
@@ -181,6 +196,7 @@ class RunEvidence:
                 or (current.get("repository") or {}).get("full_name", "").lower() != repo.lower()):
             raise Unavailable("Run/attempt does not match the checked-out revision and repository")
         self.api, self.run, self.sha = api, run, sha
+        self.workflow = current.get("path")
         self.since = timestamp(current.get("run_started_at"))
         self.until = timestamp(api.metadata(f"runs/{run}/attempts/{attempt+1}").get("run_started_at")) if attempt < last else None
         jobs = api.listing(f"runs/{run}/attempts/{attempt}/jobs", "jobs")
@@ -259,6 +275,10 @@ def observe(revision, evidence, tool, args):
         data = evidence.log(args.get("name", ""))
     elif tool == "artifacts":
         data = "\n".join(evidence.names())
+    elif args.get("name") in getattr(evidence, "inventories", {}):
+        if args.get("member"):
+            raise ValueError("The frozen archive is represented only by its inventory")
+        data = evidence.read(evidence.inventories[args["name"]])
     else:
         data = archive_text(evidence.archive(args.get("name", "")), args.get("member", ""))
     return excerpt(data, args.get("start", 1), args.get("find", ""))

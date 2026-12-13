@@ -3,15 +3,17 @@
   "source": {"historical": 10, "bench": 20},
   "category": {"C1": 12, "C2": 4, "C3": 4, "C4": 4, "C5": 6},
   "development": {
-    "repositories": ["https://github.com/mishnevo/ci-diagnosis-agent", "local/transfer", "local/project", "local/probe-study"],
-    "projects": ["ci-diagnosis-agent", "python-limit", "java-maven", "artifact-transfer", "transfer", "refunds", "archive", "money", "java", "probe_study"],
+    "repositories": ["https://github.com/mishnevo/ci-diagnosis-agent", "local/transfer", "local/project", "local/probe-study",
+      "https://github.com/shirjankhadka1/investment-analyst-toolkit", "https://github.com/marlesson/mars-rec"],
+    "projects": ["ci-diagnosis-agent", "python-limit", "java-maven", "artifact-transfer", "transfer", "refunds", "archive", "money", "java", "probe_study",
+      "investment-analyst-toolkit", "mars-rec"],
     "families": [
       "transfer", "artifact-transfer", "jar", "archive", "java", "money", "ambiguous",
       "transient", "persistent", "compound", "denied", "no_signal", "no_budget",
       "bad-host", "bad-rules", "bad-jar", "bad-release", "strict-limit", "one-503",
       "persistent-503", "unbraced-if", "misspelled-argument", "missing-cap", "rename-function",
       "different_failure", "skip", "marker", "insensitive", "substitution", "checkstyle",
-      "two_causes", "release_version_drift"
+      "two_causes", "release_version_drift", "python-compile", "make-parse"
     ],
     "revisions": {
       "demo/code-boundary": "0c1e81f6ab0a2a7585510128081a72d4025e938a",
@@ -29,7 +31,9 @@
       "T8/04": "1c9af0954b83591177f27709679de835e4cd6d10",
       "T8/05": "ecb3bbb13b2b4320b00f26f76f585aee81d0e003",
       "T8/06": "2b62d702cc6180069c3aa66f6a7acc57dbd46387",
-      "T8/07": "2b62d702cc6180069c3aa66f6a7acc57dbd46387"
+      "T8/07": "2b62d702cc6180069c3aa66f6a7acc57dbd46387",
+      "T12/python-failure": "42b38dc7dfb41d36fad4992d78e62e1cc858eee6",
+      "T12/make-failure": "ab7c51b74cbbff5f2db6d7ce6ec17eee82d24136"
     }
   }
 }

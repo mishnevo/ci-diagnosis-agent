@@ -194,6 +194,35 @@ Use stages and files from incident.comparison. If incident.confirmed is present,
 COMPARISON_OUTPUT_LIMIT = 2048
 
 
+def _wire_packet(phase, payload):
+    """Keep the complete allowlist for validation without retransmitting a whole project tree."""
+    parent = {"plan": "context", "open": "incident"}.get(phase)
+    packet = payload.get(parent, {}).get("comparison", {}) if parent else payload
+    if "workflow" not in packet or "files" not in packet:
+        return payload
+    paths = set(packet["files"])
+    short = [name for name in packet["locations"] if name not in paths]
+    visible = packet["log"] + "\n" + packet["diff"]
+    # This view depends only on the common public packet, never the rubric or Replay.
+    selected = [name for name in packet["files"] if name in visible or name == packet["workflow"]["path"]][:24]
+    if len(paths) <= 24:
+        selected = packet["files"]
+    view = {**packet, "files": selected, "locations": [*short, *selected]}
+    if len(selected) < len(paths):
+        view["file_count"] = len(paths)
+        view["path_note"] = ("Only paths visible in the log, diff and workflow are shown. "
+                             "Other exact Git paths discovered with the files tool are also allowed.")
+    if parent is None:
+        return view
+    result = {**payload, parent: {**payload[parent], "comparison": view}}
+    if phase == "plan":
+        result["locations"] = view["locations"]
+        # The complete catalogue is already present at the top level of a plan.
+        view.pop("operations", None)
+        view.pop("locations", None)
+    return result
+
+
 class Adviser:
     def __init__(self, transport: CompletionTransport):
         self.transport = transport
@@ -204,6 +233,7 @@ class Adviser:
             prompt = prompt.replace("Only these four action formats are valid:", "Base action formats:") + RESPONSE_PROMPT
         if phase == "open" and "comparison" in payload.get("incident", {}):
             prompt += LOCATION_PROMPT
+        payload = _wire_packet(phase, payload)
         messages = [{"role": "system", "content": prompt},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]
         # Reserve a conservative UTF-8 byte allowance when the provider tokenizer is unavailable.

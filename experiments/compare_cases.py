@@ -27,6 +27,8 @@ def digest(data):
 def input_digest(folder):
     files = [folder / f"{name}.json" for name in ("baseline", "graph", "contract", "start")]
     files.extend(sorted((folder / "logs").iterdir()))
+    if (folder / "inventories").exists():
+        files.extend(sorted((folder / "inventories").iterdir()))
     return digest({p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in files})
 
 

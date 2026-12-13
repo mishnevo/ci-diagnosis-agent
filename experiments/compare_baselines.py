@@ -112,7 +112,7 @@ def oneshot(revision, start, adviser, budget):
     """B: send precisely one public packet. Invalid answers receive no repair turn."""
     if start.get("sha") != revision.sha or not all(k in start for k in _REQUIRED):
         return _report(revision, budget, "invalid_input", "Incomplete packet or wrong revision")
-    packet = public({key: value for key, value in start.items() if key in START_FIELDS})
+    packet = public({key: value for key, value in start.items() if key in START_FIELDS or key == "workflow"})
     reply, event = adviser.ask("oneshot", packet, budget)
     if event["status"] != "received":
         status = "budget_exhausted" if event["status"] == "budget_exceeded" else event["status"]

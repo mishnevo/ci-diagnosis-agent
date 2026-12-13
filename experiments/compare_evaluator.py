@@ -8,6 +8,7 @@ from pathlib import Path
 from ci_agent.investigation import Budget
 from ci_agent.open_sources import Revision, clean
 from ci_agent.open_verify import Contract, Verifier
+from . import external_assessment
 from .action_money import REQUIREMENT, _hidden_check
 
 
@@ -50,12 +51,14 @@ def localization_scores(expected, proposal, packet):
     return scores
 
 
-def _specific_question(proposal):
+def _specific_question(proposal, terms=None):
     question = proposal.get("question")
     if (proposal.get("patch") not in (None, "") or not isinstance(question, str)
             or len(question) > 1600 or "\0" in question
             or not question.rstrip().endswith("?") or not any(c.isalpha() for c in question)):
         return False
+    if terms is not None:
+        return bool(terms) and external_assessment.question_matches(question, terms)
     # Match the amounts independently: 10.005 must never count as 10.00.
     amounts = {s.replace(",", ".") for s in re.findall(r"(?<![\d.])10[.,](?:005|00|01)(?!\d)", question)}
     return amounts == {"10.005", "10.00", "10.01"}
@@ -79,10 +82,15 @@ def _baseline(verifier, budget, result):
     return None
 
 
-def _verify_candidate(verifier, budget, expected, patch, result):
+def _verify_candidate(verifier, budget, expected, patch, result, investigation):
     contract = verifier.contract
     source_lines = {}
-    if expected["family"] == "money":
+    external = expected["family"] == "external"
+    if external:
+        external_assessment.attach_checks(contract, expected)
+        if expected["outcome"] == "recommendation":
+            source_lines = external_assessment.recommendation_lines(verifier.revision, contract, investigation)
+    elif expected["family"] == "money":
         # The evaluator has its own source snapshot. It assesses the proposed change
         # independently of the strategy's claimed location and citation protocol.
         for path in verifier.revision.entries:
@@ -95,11 +103,15 @@ def _verify_candidate(verifier, budget, expected, patch, result):
     try:
         outcome = verifier.run(patch, budget, source_lines=source_lines)
     except ValueError as exc:
-        result["reason"] = clean(str(exc))[:300]
+        result["reason"] = "Candidate rejected by the verifier" if external else clean(str(exc))[:300]
         return "rejected"
     conditions = outcome["conditions"]
     result.update(checks={c["name"]: c["state"] for c in outcome["checks"]},
                   conditions=conditions, changed=outcome["changed"])
+    if external:
+        action = "recommend" if expected["outcome"] == "recommendation" else "verify"
+        if outcome.get("action") != action:
+            return "rejected"
     if "unavailable" in result["checks"].values():
         return "evaluation_unavailable"
     if "failed" in conditions.values():
@@ -109,7 +121,7 @@ def _verify_candidate(verifier, budget, expected, patch, result):
     return "passed" if outcome["passed"] else "failed"
 
 
-def evaluate(folder, expected, proposal, *, image=None, packet=None):
+def evaluate(folder, expected, proposal, *, image=None, packet=None, investigation=None):
     """Score only the final answer against a fresh snapshot of the trusted fixture.
 
     A wrong location and a working patch can coexist. An unavailable evaluator
@@ -125,6 +137,14 @@ def evaluate(folder, expected, proposal, *, image=None, packet=None):
         result[metric] = result["passed"] if available else None
         return result
 
+    external = expected["family"] == "external"
+    if external and packet:
+        loc = expected["localization"]
+        if (packet.get("sha", expected["sha"]) != expected["sha"]
+                or any(loc[key] is not None and key + "s" in packet and loc[key] not in packet[key + "s"]
+                       for key in ("stage", "file"))):
+            result["localized"] = None
+            return finish("evaluation_unavailable")
     if not isinstance(proposal, dict):
         return finish("missing_proposal")
     if proposal.get("sha") != expected["sha"]:
@@ -137,10 +157,14 @@ def evaluate(folder, expected, proposal, *, image=None, packet=None):
         if revision.sha != expected["sha"]:
             return finish("evaluation_unavailable")
         contract = Contract(folder / "contract.json")
+        if external and (not contract.response.get("requirement")
+                         or bool(contract.response.get("disputed")) != (expected["outcome"] == "clarification")):
+            return finish("evaluation_unavailable")
         if expected["outcome"] == "clarification":
-            if expected["family"] != "ambiguous" or not contract.response.get("disputed"):
+            if expected["family"] not in ("ambiguous", "external") or not contract.response.get("disputed"):
                 return finish("evaluation_unavailable")
-            return finish("passed" if _specific_question(proposal) else "failed")
+            terms = expected["required_terms"] if external else None
+            return finish("passed" if _specific_question(proposal, terms) else "failed")
         patch = proposal.get("patch")
         if not isinstance(patch, str) or not patch.strip():
             return finish("missing_proposal")
@@ -164,7 +188,7 @@ def evaluate(folder, expected, proposal, *, image=None, packet=None):
             error = _baseline(verifier, budget, result)
             if error:
                 return finish(error)
-            return finish(_verify_candidate(verifier, budget, expected, patch, result))
+            return finish(_verify_candidate(verifier, budget, expected, patch, result, investigation))
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         result["reason"] = type(exc).__name__
         return finish("evaluation_unavailable")
