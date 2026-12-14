@@ -96,6 +96,7 @@ def diagnose(graph, reader, adviser, budget, result):
             # A new plan must require an unobserved operation. An unknown
             # answer also consumes its probe. The memory ablation can reread.
             if not forget and graph.operations.keys() <= facts.keys():
+                result["planner_stop"] = "catalogue_exhausted"
                 return [], "insufficient_evidence", "No unobserved operation remains. " + question
             # At most one expansion per evidence state. A reformulation is not a new observation.
             if last_request == len(trace):
@@ -117,8 +118,8 @@ def diagnose(graph, reader, adviser, budget, result):
             result["events"].extend(events)
             if plan is None:
                 last = events[-1]
-                status = {"invalid_response": "provider_error", "budget_exceeded": "budget_exhausted"}.get(
-                    last["status"], last["status"])
+                # An exhausted schema retry is a model outcome, not a transport outage.
+                status = "budget_exhausted" if last["status"] == "budget_exceeded" else last["status"]
                 return [], status, last.get("reason") or last.get("feedback") or question
             if forget and plans:
                 memory.clear()

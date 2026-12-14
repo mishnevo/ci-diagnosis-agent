@@ -233,6 +233,12 @@ def _environment():
 
 def admit(root, expect_lock=None):
     """Check all declared cases. A mismatch never silently drops a row from the denominator."""
+    report, manifest, _ = admit_snapshots(root, expect_lock)
+    return report, manifest
+
+
+def admit_snapshots(root, expect_lock=None):
+    """Keep the exact checked snapshots for the private evaluator; do not reopen inputs."""
     index = metadata(root / "index.json")
     require(set(index) == {"projects", "development"} and isinstance(index["projects"], dict),
             "Expected project groups and development exclusions")
@@ -259,7 +265,7 @@ def admit(root, expect_lock=None):
     ready = report["ready"] and admitted == len(results)
     return {"version": PROTOCOL_VERSION, "environment": _environment(),
             "ready": ready, "agent_evaluated": False, "admitted": admitted,
-            "lock_sha256": lock if ready else None, "inventory": report, "results": results}, manifest
+            "lock_sha256": lock if ready else None, "inventory": report, "results": results}, manifest, trials
 
 
 def main(argv=None):

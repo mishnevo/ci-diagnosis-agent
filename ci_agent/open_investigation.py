@@ -2,7 +2,7 @@
 import hashlib
 import json
 
-from . import action_policy
+from . import action_policy, outcome_review
 from .edit_scope import UnsupportedEdit
 from .graph_investigation import diagnose, observe_fact
 from .graph_sources import FactReader
@@ -33,6 +33,17 @@ def phrase(value, label, limit=900):
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ValueError("Expected short nonempty text for " + label)
     return clean(value.strip())
+
+
+def _candidate(reply, seen):
+    patch = reply.get("patch")
+    if not isinstance(patch, str) or not patch.strip() or len(patch) > 48000:
+        raise ValueError("Missing or oversized unified diff")
+    patch = patch.rstrip("\n") + "\n"
+    digest = hashlib.sha256(patch.encode()).hexdigest()
+    if digest in seen:
+        raise ValueError("This exact candidate was already attempted")
+    return patch, digest
 
 
 def supported(reply, observations, *, limit=12):
@@ -120,6 +131,8 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
         context["comparison"] = comparison
         result["ablation"] = ablation
     planned = policy != "model"
+    review = None
+    terminal, review_reads = False, 0
     if graph is not None:
         graph = graph.bind(revision, source)
         if ablation == "graph":
@@ -131,6 +144,11 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
     def finish(status, reason=""):
         if status == "diagnosis_only" and marker_only and not response:
             reason = "At least one check has only a success marker and no independent test or artifact evidence"
+        if review and status not in ("diagnosis_only", "verified_repair", "recommendation", "proposed",
+                                     "retry_succeeded", "retry_failed"):
+            # A failed proposal can stay in the audit trail, but must not
+            # become a diagnosis attached to a later question or abstention.
+            result["diagnosis"] = None
         usage = budget.usage()
         if response:
             usage["retries"] = budget.retries
@@ -166,31 +184,67 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
         reader = FactReader(revision, source, graph.sources, logs)
     if planned:
         versions, status, reason = diagnose(graph, reader, adviser, budget, result)
-        if not versions:
-            return finish(status, reason)
         findings = _findings(versions, result)
-        result["findings"] = findings
-        if len(findings) > 1:
-            result["compound"] = True
-            return finish("diagnosis_only", "Independent findings require separate review")
-        result["diagnosis"] = findings[0]
-        if not repair and not response:
-            return finish("diagnosis_only", "Required observations confirmed within the proposed hypotheses")
-        # Enter the same isolated repair path as the original mode. Further tool calls
-        # may supply patch context but cannot overwrite the evidence-based finding.
-        context["confirmed"] = findings[0]
+        if not versions:
+            if status != "insufficient_evidence" or not response:
+                return finish(status, reason)
+            terminal = response.get("disputed") is True
+            evidence = outcome_review.exhausted_basis(result, graph, target, terminal)
+            if not evidence or not (terminal or repair):
+                return finish(status, reason)
+            result["planner_question"] = result.pop("question")
+            review = outcome_review.review_context(evidence, terminal=terminal)
+        else:
+            # Matching a pattern of passing/failing tests does not identify
+            # the cause, even if it eliminated every other model hypothesis.
+            direct, matched = [], []
+            for version, finding in zip(versions, findings):
+                if outcome_review.outcomes_only(version, graph):
+                    matched.append({**finding, "cause_verified": False})
+                else:
+                    direct.append(finding)
+            if matched:
+                result["matched_hypotheses"] = matched
+            if direct:
+                result["findings"] = direct
+            if len(findings) > 1:
+                if matched:
+                    return finish("insufficient_evidence", "Test outcomes do not establish independent causes")
+                result["compound"] = True
+                return finish("diagnosis_only", "Independent findings require separate review")
+            if matched:
+                if not repair and not response:
+                    return finish("insufficient_evidence", "A test outcome alone cannot establish a cause")
+                evidence = outcome_review.matched_basis(result, graph, target, matched[0]["evidence"])
+                if not evidence:
+                    return finish("insufficient_evidence", "No observation of the reproduced target test failure")
+                review = outcome_review.review_context(evidence, terminal=False)
+            else:
+                result["diagnosis"] = context["confirmed"] = direct[0]
+                if not repair and not response:
+                    return finish("diagnosis_only", "Required observations confirmed within the proposed hypotheses")
         history.extend({"id": ref, **entry} for ref, entry in observations.items())
-        history.append({"feedback": "Use incident.confirmed as the diagnosis. Inspect relevant files, then "
-                        "propose a minimal patch, citing the required observed evidence. If unsafe, stop."})
+        if review:
+            if response and not marker_only:
+                outcome_review.enable_retry_log(review, response, contract.target, logs, budget)
+            context["matched_evidence"] = review
+        else:
+            history.append({"feedback": "Use incident.confirmed as the diagnosis. Inspect relevant files, then "
+                            "propose a minimal patch, citing the required observed evidence. If unsafe, stop."})
         requested_patch = True
 
     while budget.remaining(reserve=True) > 0 and budget.model_calls < budget.max_model_calls:
         payload = {"incident": context, "history": history}
         reply, event = adviser.ask("open", payload, budget)
         events.append(event)
+        if review and event["status"] in ("received", "invalid_response") and (
+                budget.remaining(reserve=True) <= 0 or budget.charged_tokens > budget.max_tokens):
+            return finish("budget_exhausted", "Outcome review exceeded the remaining budget")
         if event["status"] == "invalid_response":
+            if terminal:
+                return finish("invalid_response", "Expected a single clarification")
             if len(events) > 1 and events[-2]["status"] == "invalid_response":
-                return finish("provider_error", "Two consecutive responses did not contain a JSON action")
+                return finish("invalid_response", "Two consecutive responses did not contain a JSON action")
             event["feedback"] = "Your response was empty or malformed. Return exactly one JSON action, without Markdown."
             history.append({"feedback": event["feedback"]})
             continue
@@ -200,8 +254,12 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
             return finish(event["status"], "No usable provider response")
         kind = reply.get("kind")
         try:
+            if terminal and kind not in ("clarify", "stop"):
+                return finish("invalid_response", "The final clarification cannot trigger another action")
             if kind == "stop":
-                if planned:
+                if terminal and set(reply) != {"kind", "reason"}:
+                    return finish("invalid_response", "Do not combine stop with another action")
+                if planned and not review:
                     return finish("diagnosis_only", phrase(reply.get("reason"), "reason"))
                 return finish("insufficient_evidence", phrase(reply.get("reason"), "reason"))
             if kind == "inspect":
@@ -210,6 +268,12 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 tool, args = reply.get("tool"), reply.get("args", {})
                 if not isinstance(tool, str) or not isinstance(args, dict):
                     raise ValueError("Expected a tool name and arguments")
+                if review:
+                    retry_log = (tool == "log" and "retry_log" in review and args.get("name") == review["retry_log"])
+                    if tool != "file" and not retry_log:
+                        raise ValueError("Only inspect a source file or the authorised retry log")
+                    if review_reads >= outcome_review.MAX_SOURCE_READS:
+                        return finish("insufficient_evidence", "Source review limit reached")
                 signature = json.dumps([tool, args], sort_keys=True)
                 action = {"hypothesis": goal, "expect": expect, "tool": tool, "args": args}
                 event.update(action)
@@ -218,6 +282,8 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 if budget.probes >= budget.max_probes:
                     return finish("budget_exhausted", "Observation limit reached")
                 budget.probes += 1
+                if review:
+                    review_reads += 1
                 seen_queries[signature] = "unavailable"
                 if comparison is not None and tool == "fact":
                     if set(args) != {"key"} or not isinstance(args["key"], str) or args["key"] not in graph.operations:
@@ -234,17 +300,28 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 continue
             if kind not in ("diagnose", "propose") and not (response and kind in ("retry", "clarify")):
                 raise ValueError("Choose a supported action for the current objective")
+            candidate = _candidate(reply, seen_patches) if review and kind == "propose" else None
             finding = supported(reply, observations, limit=24 if planned or comparison is not None else 12)
             cited = finding
             if planned and not budget.retries:
-                required = {ref["id"] for ref in result["diagnosis"]["evidence"]}
+                basis = review or context["confirmed"]
+                required = {ref["id"] for ref in basis["evidence"]}
                 if not required <= {ref["id"] for ref in finding["evidence"]}:
-                    raise ValueError("Cite every required observation in incident.confirmed.evidence")
-                finding = context["confirmed"]
-            if comparison is not None:
+                    raise ValueError("Cite every required observation in the incident evidence")
+                if not review:
+                    finding = context["confirmed"]
+                elif kind in ("retry", "clarify"):
+                    finding = outcome_review.non_edit(reply, cited, comparison)
+                else:
+                    finding = outcome_review.grounded(reply, cited, observations, comparison)
+            if comparison is not None and not review:
                 details = validate_localization(reply, comparison, confirmed=finding.get("location"))
                 finding = {**finding, **details}
             if response:
+                if kind == "clarify":
+                    question = phrase(reply.get("question"), "developer question")
+                    if not question.endswith("?") or not any(c.isalpha() if review else c.isalnum() for c in question):
+                        raise ValueError("Ask a concrete question ending in a question mark")
                 action, reason = action_policy.choose(
                     response, kind=kind, target=contract.target, original=logs["@original/" + contract.target],
                     finding=cited, observations=observations, budget=budget, can_verify=not marker_only,
@@ -254,15 +331,16 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 result["actions"].append(decision)
                 if budget.retries and action != "stop":
                     result.update(compound=True, findings=[result["retries"][0]["diagnosis"], finding])
+                if review and action == "stop":
+                    return finish("action_blocked", reason)
+            if response and action == "clarify":
+                result["question"] = question
+                result["clarification" if review else "diagnosis"] = finding
+                event.update({"kind": kind, **finding})
+                return finish("needs_clarification", reason)
             result["diagnosis"] = finding
             event.update({"kind": kind, **finding})
             if response:
-                if action == "clarify":
-                    question = phrase(reply.get("question"), "developer question")
-                    if not question.endswith("?") or not any(c.isalnum() for c in question):
-                        raise ValueError("Ask a concrete question ending in a question mark")
-                    result["question"] = question
-                    return finish("needs_clarification", reason)
                 if action in ("stop", "diagnose"):
                     return finish("action_blocked" if action == "stop" else "diagnosis_only", reason)
                 if action == "retry":
@@ -283,6 +361,8 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                     # Preserve the first finding, but do not use it to explain the new failure.
                     new_failure = detail
                     context.pop("confirmed", None)
+                    context.pop("matched_evidence", None)
+                    review = None
                     context["verification"]["logs"].extend(names)
                     history.append({"first_finding": finding, "logs": names,
                                     "feedback": "A different failure surfaced. Inspect and cite the retry log. "
@@ -299,13 +379,7 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 continue
             if kind == "diagnose" or not repair:
                 return finish("diagnosis_only", "Conclusion with source citations; repair unverified")
-            patch = reply.get("patch")
-            if not isinstance(patch, str) or not 1 <= len(patch) <= 48000:
-                raise ValueError("Missing or oversized unified diff")
-            patch = patch.rstrip("\n") + "\n"
-            digest = hashlib.sha256(patch.encode()).hexdigest()
-            if digest in seen_patches:
-                raise ValueError("This exact candidate was already attempted")
+            patch, digest = candidate or _candidate(reply, seen_patches)
             if budget.reruns >= budget.max_reruns or not budget.remaining():
                 return finish("budget_exhausted", "Verification budget exhausted")
             if ablation == "precheck":
@@ -350,6 +424,8 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 if response and outcome["action"] == "recommend":
                     result["recommendation"] = action_policy.recommendation(
                         contract, attempt, finding["cause"], cited["evidence"])
+                    if review:
+                        result["recommendation"]["cause_verified"] = False
                     event["outcome"] = "recommendation"
                     return finish("recommendation", "Public checks passed in a copy. Developer review required")
                 event["outcome"] = "verified"
@@ -366,6 +442,8 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
             history.append({**finding, **feedback})
         except (ValueError, TypeError, Unavailable) as e:
             event["feedback"] = clean(str(e))[:600]
+            if terminal:
+                return finish("invalid_response", event["feedback"])
             history.append({"feedback": event["feedback"], "last_action": {
                 k: reply[k] for k in ("kind", "tool", "args", "hypothesis", "expect", "cause", "evidence") if k in reply}})
     return finish("budget_exhausted", "Time, tokens or model-turn limit reached")

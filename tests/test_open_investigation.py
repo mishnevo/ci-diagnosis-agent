@@ -225,7 +225,7 @@ def test_snapshot_and_patch_scope(incident, tmp_path):
 
 @pytest.mark.parametrize("second,status", [
     ('{"kind":"stop","reason":"Missing source"}', "insufficient_evidence"),
-    ("bad JSON", "provider_error"),
+    ("bad JSON", "invalid_response"),
 ])
 def test_invalid_completion_gets_one_retry_with_accounted_usage(incident, monkeypatch, second, status):
     turns = iter(["    ", second])
