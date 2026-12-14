@@ -35,7 +35,7 @@ def metadata(path):
 
 
 def files(root):
-    """Bench inputs are portable, non-executable regular files."""
+    """Portable regular files. Control overlays later inherit Git modes."""
     result = {}
     for entry in directory(root).rglob("*"):
         require(not entry.is_symlink(), "No linked inputs")
@@ -43,6 +43,16 @@ def files(root):
             result[relative(entry.relative_to(root).as_posix())] = (0o644, read(entry))
     require(result and len(result) <= 256, "Expected 1 to 256 input files")
     return result
+
+
+def control_overlay(root, reference):
+    """Only replace selected files, preserving the reference permissions."""
+    changes = {}
+    for path, (_, data) in files(root).items():
+        require(path in reference and data != reference[path][1],
+                "Each control file must change an existing reference file")
+        changes[path] = (reference[path][0], data)
+    return changes
 
 
 def materialize(snapshot, root):
@@ -122,8 +132,10 @@ def historical(root, case):
                 and re.fullmatch("[0-9a-f]{40}", ref["sha"])
                 and all(type(ref[k]) is int and ref[k] > 0 for k in ("job", "run", "attempt"))
                 and isinstance(ref["marker"], str) and ref["marker"].strip(), "Invalid historical reference")
-        require(isinstance(job["name"], str) and job["name"].strip()
-                and job == {**ref, "name": job["name"], "conclusion": conclusion}
+        # A matrix display name is not the YAML key. The curator must attest
+        # the binding for both attempts independently of the case declaration.
+        require(isinstance(job, dict) and isinstance(job.get("name"), str) and job["name"].strip()
+                and job == {**ref, "job_key": case["job"], "name": job["name"], "conclusion": conclusion}
                 and all(type(job[k]) is int for k in ("job", "run", "attempt")), "Job receipt mismatch")
         data = read(root / log_name)
         log = data.decode("utf-8-sig")

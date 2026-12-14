@@ -47,9 +47,10 @@ def result(ok, text="out of room"):
             "output": gate.PASS if ok else text, "matches_failure": not ok and "out of room" in text}
 
 
-def test_lock_separates_incident_identity_from_operator_checks(tmp_path, study):
+def test_lock_separates_incident_identity_from_operator_checks(tmp_path, study, monkeypatch):
     report, manifest = gate.admit(tmp_path)
     assert report["ready"] and not report["agent_evaluated"]
+    assert report["version"] == 2 and report["environment"]["python"]
     assert len(report["results"][0]["checks"]) == 4
     lock = report["lock_sha256"]
     assert gate.admit(tmp_path, lock) == (report, manifest)
@@ -60,8 +61,21 @@ def test_lock_separates_incident_identity_from_operator_checks(tmp_path, study):
     assert subprocess.check_output(["git", "show", "HEAD:a.json"], cwd=project) == (study / "input/a.json").read_bytes()
     (study / "hidden.py").write_text("print('other check')")
     assert gate.admit(tmp_path)[0]["lock_sha256"] != lock
+    monkeypatch.setattr(gate, "run_check", lambda *_: pytest.fail("ran a check before validating the lock"))
     with pytest.raises(ValueError, match="lock mismatch"):
         gate.admit(tmp_path, lock)
+
+
+def test_lock_pins_protocol_but_not_host_metadata(tmp_path, study, monkeypatch):
+    baseline, _ = gate.admit(tmp_path)
+    monkeypatch.setattr(gate, "_environment", lambda: {"python": "another version"})
+    replay, _ = gate.admit(tmp_path, baseline["lock_sha256"])
+    assert replay["environment"] != baseline["environment"]
+    assert replay["lock_sha256"] == baseline["lock_sha256"]
+    monkeypatch.setattr(gate, "PROTOCOL_VERSION", 1)
+    previous, _ = gate.admit(tmp_path)
+    assert previous["inventory"] == baseline["inventory"]
+    assert previous["ready"] and previous["lock_sha256"] != baseline["lock_sha256"]
 
 
 @pytest.mark.parametrize("reason", ["wrong_error", "unavailable", "already_green", "weak_hidden", "fix_fails"])
@@ -161,7 +175,8 @@ def history(tmp_path, study, alternative=False):
         case["alternatives"] = ["b.json"]
     workflow = project / case["workflow"]
     workflow.parent.mkdir(parents=True)
-    workflow.write_text("jobs:\n  build:\n    runs-on: ubuntu-latest\n")
+    workflow.write_text("jobs:\n  build:\n    name: build on Linux\n    runs-on: ubuntu-latest\n"
+                        "  lint:\n    runs-on: ubuntu-latest\n")
     _git(project, "add", case["workflow"])
     receipt = {"repository": case["repository"], "workflow": case["workflow"]}
     for i, (side, log, conclusion) in enumerate([("bad", "failed.log", "failure"), ("fix", "passed.log", "success")], 1):
@@ -172,7 +187,7 @@ def history(tmp_path, study, alternative=False):
         _git(project, "commit", "-qm", side)
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
         case[side] = dict(sha=sha, attempt=1, job=i + 10, run=i, marker="job " + conclusion)
-        receipt[side] = dict(case[side], conclusion=conclusion, name="build on Linux")
+        receipt[side] = dict(case[side], conclusion=conclusion, name="build on Linux", job_key="build")
         (folder / log).write_text(sha + "\njob " + conclusion)
     save(folder / "case.json", case)
     save(folder / "hosted.json", receipt)
@@ -209,6 +224,9 @@ def test_history_uses_bound_git_objects_and_job_evidence(tmp_path, study, monkey
     if fault == "job":
         case = gate.metadata(folder / "case.json")
         save(folder / "case.json", dict(case, job="typo"))
+        for side in ("bad", "fix"):
+            receipt[side]["job_key"] = "typo"  # Agreement alone cannot attest an absent YAML key.
+        save(folder / "hosted.json", receipt)
     elif fault == "marker":
         (folder / "failed.log").write_text(receipt["bad"]["sha"])
     elif fault == "origin":
@@ -220,3 +238,121 @@ def test_history_uses_bound_git_objects_and_job_evidence(tmp_path, study, monkey
         save(folder / "hosted.json", receipt)
     with pytest.raises(ValueError):
         gate.admit(tmp_path)
+
+
+@pytest.mark.parametrize("change", ["other_existing_job", "legacy", "bad", "fix"])
+def test_both_receipts_must_pin_the_declared_workflow_job(tmp_path, study, monkeypatch, change):
+    folder, receipt = history(tmp_path, study)
+    monkeypatch.setattr(gate, "run_check", lambda *_: pytest.fail("unexpected check"))
+    if change == "other_existing_job":
+        save(folder / "case.json", dict(gate.metadata(folder / "case.json"), job="lint"))
+    elif change == "legacy":
+        for side in ("bad", "fix"):
+            del receipt[side]["job_key"]
+    else:
+        receipt[change]["job_key"] = "lint"
+    save(folder / "hosted.json", receipt)
+    with pytest.raises(ValueError):
+        gate.admit(tmp_path)
+
+
+@pytest.fixture
+def with_hidden(tmp_path, study, monkeypatch):
+    folder, _ = history(tmp_path, study)
+    monkeypatch.setitem(gate.PLAN, "source", {"bench": 0, "historical": 1})
+    (folder / "hidden.py").write_text("print('private')")
+
+    def configure(role):
+        case = gate.metadata(folder / "case.json")
+        case["hidden_role"] = role
+        if role != "regression":
+            case["hidden_failure"] = "missing symbol"
+        if role == "postcondition":
+            (folder / "control").mkdir()
+            save(folder / "control/a.json", {"limit": 3})
+        save(folder / "case.json", case)
+        return folder
+    return configure
+
+
+@pytest.mark.parametrize("role, fault", [
+    ("defect", "undeclared"), ("defect", "no_marker"), ("defect", "blank_marker"),
+    ("defect", "no_script"), ("regression", "extra_marker"), ("regression", "extra_control"),
+    ("postcondition", "missing_control"), ("postcondition", "new_file"), ("postcondition", "unchanged"),
+    ("unknown", "bad_role"),
+])
+def test_historical_hidden_contract_validated_before_execution(tmp_path, with_hidden, monkeypatch, role, fault):
+    folder = with_hidden(role)
+    case = gate.metadata(folder / "case.json")
+    monkeypatch.setattr(gate, "run_check", lambda *_: pytest.fail("unexpected check"))
+    if fault == "undeclared":
+        del case["hidden_role"], case["hidden_failure"]
+    elif fault == "no_marker":
+        del case["hidden_failure"]
+    elif fault == "blank_marker":
+        case["hidden_failure"] = "  "
+    elif fault == "no_script":
+        (folder / "hidden.py").unlink()
+    elif fault == "extra_marker":
+        case["hidden_failure"] = "wrong"
+    elif fault == "extra_control":
+        (folder / "control").mkdir()
+    elif fault == "missing_control":
+        (folder / "control/a.json").unlink()
+        (folder / "control").rmdir()
+    elif fault == "new_file":
+        save(folder / "control/b.json", {"limit": 3})
+    elif fault == "unchanged":
+        save(folder / "control/a.json", {"limit": 2})
+    save(folder / "case.json", case)
+    with pytest.raises(ValueError):
+        gate.admit(tmp_path)
+
+
+@pytest.mark.parametrize("role, fault", [
+    ("defect", None), ("defect", "always_pass"), ("defect", "wrong_failure"),
+    ("regression", None), ("regression", "fails_before"), ("regression", "fails_after"),
+    ("postcondition", None), ("postcondition", "control_build_fails"),
+    ("postcondition", "always_pass"), ("postcondition", "wrong_failure"), ("postcondition", "partial_marker"),
+])
+def test_historical_hidden_expectations(tmp_path, with_hidden, monkeypatch, role, fault):
+    folder = with_hidden(role)
+    seen = []
+
+    def check(root, spec, timeout):
+        assert {p.name for p in root.iterdir()} == {"a.json"}
+        (root / "leftover").touch()  # Even the two control runs need fresh copies.
+        value = gate.metadata(root / "a.json")["limit"]
+        hidden = spec["name"] == "hidden.py"
+        seen.append((value, hidden))
+        if not hidden:
+            return result(value != 1 and not (value >= 3 and fault == "control_build_fails"))
+        if role == "regression":
+            return result(not ((value == 1 and fault == "fails_before") or (value == 2 and fault == "fails_after")))
+        if value == 2 or fault == "always_pass":
+            return result(True)
+        text = {"wrong_failure": "cannot import library", "partial_marker": "missing symbol elsewhere"}.get(
+            fault, "missing symbol")
+        return {**result(False, text), "matches_failure": bool(spec["failure"] and spec["failure"] in text)}
+
+    monkeypatch.setattr(gate, "run_check", check)
+    report, _ = gate.admit(tmp_path)
+    row = report["results"][0]
+    assert row["hidden_role"] == role
+    assert report["ready"] is (fault is None)
+    assert row["admitted"] is report["ready"]
+    assert bool(report["lock_sha256"]) is report["ready"]
+    if fault is None:
+        assert all(c["expected"] == c["state"] for c in row["checks"])
+        expected = [(1, False), (2, False), (2, True)]
+        if role != "postcondition":
+            expected.insert(1, (1, True))
+        else:
+            expected.extend([(3, False), (3, True)])
+            assert [c["phase"] for c in row["checks"][-2:]] == ["control", "control"]
+        assert seen == expected
+        if role == "postcondition":
+            save(folder / "control/a.json", {"limit": 4})
+            changed, _ = gate.admit(tmp_path)
+            assert changed["ready"] and changed["lock_sha256"] != report["lock_sha256"]
+            assert changed["inventory"]["cohort_sha256"] == report["inventory"]["cohort_sha256"]

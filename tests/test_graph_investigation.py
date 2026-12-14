@@ -147,8 +147,8 @@ def test_two_independent_defects_are_recorded_separately(incident):
     assert not result["attempts"] and check(result) == 2
 
 
-@pytest.mark.parametrize("policy", ["adaptive", "fixed", "reserve"])
-def test_exhausted_catalogue_never_sends_a_redundant_plan_request(tmp_path, policy):
+@pytest.fixture
+def single_probe(tmp_path):
     revision = SimpleNamespace(sha="a" * 40, base=None)
     scope = {"repository": "local/project", "run": 5, "attempt": 2, "sha": revision.sha}
     path = tmp_path / "build.log"
@@ -158,14 +158,46 @@ def test_exhausted_catalogue_never_sends_a_redundant_plan_request(tmp_path, poli
               "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
     spec = {"version": 1, "scope": scope, "sources": {"build": source}, "order": [], "transfers": []}
     graph = IncidentGraph(spec, revision, evidence)
-    proposal = {"kind": "plan", "version": 1,
-                "probes": [{"id": "q", **next(iter(graph.operations.values()))}],
-                "hypotheses": [version("x", "build", q="no")]}
-    report = investigate(revision, evidence, Adviser(Replay([proposal])), Budget(max_model_calls=5),
-                         None, "Missing output", policy=policy, graph=graph)
+
+    def run(*answers, policy="adaptive", ablation=None, **limits):
+        plans = [{"kind": "plan", "version": 1,
+                  "probes": [{"id": "q", **next(iter(graph.operations.values()))}],
+                  "hypotheses": [version("x", "build", q=answer)]} for answer in answers]
+        packet = {"sha": revision.sha, "locations": ["build"], "operations": graph.operations}
+        return investigate(revision, evidence, Adviser(Replay(plans)), Budget(max_model_calls=5, **limits),
+                           None, "Missing output", policy=policy, graph=graph,
+                           comparison=packet if ablation else None, ablation=ablation)
+    return run
+
+
+@pytest.mark.parametrize("policy", ["adaptive", "fixed", "reserve"])
+def test_exhausted_catalogue_never_sends_a_redundant_plan_request(single_probe, policy):
+    report = single_probe("no", policy=policy)
     assert report["status"] == "insufficient_evidence" and not report["diagnosis"]
     assert "No unobserved operation" in report["reason"]
     assert report["usage"]["model_calls"] == 1 and check(report) == 1
+
+
+def test_last_unknown_is_consumed_but_does_not_disprove_a_hypothesis(single_probe, tmp_path):
+    (tmp_path / "build.log").write_text("different bytes")
+    report = single_probe("no")
+    assert report["status"] == "insufficient_evidence" and report["open"] == ["x"]
+    assert not report["rejected"] and report["observations"]["E1"]["fact"]["value"] is None
+    assert report["usage"]["model_calls"] == 1 and check(report) == 1
+
+
+@pytest.mark.parametrize("answer,status", [("no", "budget_exhausted"), ("yes", "diagnosis_only")])
+def test_last_probe_resolves_before_budget_and_catalogue_exhaustion(single_probe, answer, status):
+    report = single_probe(answer, max_probes=1)
+    assert report["status"] == status
+    assert report["usage"]["model_calls"] == 1 and check(report) == 1
+
+
+def test_memory_ablation_can_replan_and_read_the_same_probe(single_probe):
+    report = single_probe("no", "yes", ablation="memory")
+    assert report["status"] == "diagnosis_only"
+    assert report["usage"]["model_calls"] == 2 and check(report) == 2
+    assert report["trace"][0]["probe"] == report["trace"][1]["probe"]
 
 
 def test_provider_failure_and_probe_limit_have_different_statuses(incident):
