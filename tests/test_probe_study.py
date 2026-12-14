@@ -42,18 +42,23 @@ def test_every_snapshot_order_policy_and_budget_audited(results):
             assert set(report["graph"]["costs"].values()) == {1}
             assert list(report["graph"]["sources"]) == row["registry"].split()
             assert [step["fact"]["source"] for step in report["trace"]] == row["path"].split()
-            assert row["confirmed"] == row["correct"] == str(bool(row["location"]))
+            assert row["matched"] == row["correct"] == str(bool(row["location"]))
             plan = report["plans"][0]["hypotheses"]
             assert plan == plans.setdefault(row["layout"], plan)
-            if row["confirmed"] == "True":
-                assert row["location"] == row["defect"] == report["diagnosis"]["location"]
+            assert report["diagnosis"] is None
+            assert row["status"] == report["status"]
+            if row["matched"] == "True":
+                match, = report["matched_hypotheses"]
+                assert report["status"] == "insufficient_evidence"
+                assert row["location"] == row["defect"] == match["location"]
+                assert match["cause_verified"] is False and match["evidence"]
             else:
-                assert report["status"] == "budget_exhausted" and report["diagnosis"] is None
+                assert report["status"] == "budget_exhausted" and not report.get("matched_hypotheses")
 
 
 def test_short_budget_and_negative_control(results):
     summary = read_json(results / "summary.json")
-    assert summary["series"] == "synthetic_control"
+    assert summary["series"] == "synthetic_control" and summary["phase"] == "selector_localization"
     assert summary["scenarios"] == 4 and summary["runs"] == 768 and summary["orders_per_scenario"] == 24
     for limit in ("2", "4"):
         control = summary["layouts"]["independent"][limit]
@@ -98,7 +103,7 @@ def test_reserve_experiment_controls_and_trace(tmp_path):
     assert [short[k]["correct"] for k in ("fixed", "adaptive", "reserve")] == [122, 160, 240]
     assert short["reserve"]["first_wrong_runs"] == 360
     assert short["reserve"]["first_wrong_correct"] == 120
-    assert all(not stats["false_confirmations"] for limits in summary["layouts"].values()
+    assert all(not stats["false_matches"] for limits in summary["layouts"].values()
                for group in limits.values() for stats in group.values())
     paired = summary["reserve_vs_adaptive"]["cross"]["2"]
     assert paired["only_reserve_correct"] == 80 and paired["only_adaptive_correct"] == 0

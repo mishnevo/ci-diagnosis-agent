@@ -200,6 +200,21 @@ def test_memory_ablation_can_replan_and_read_the_same_probe(single_probe):
     assert report["trace"][0]["probe"] == report["trace"][1]["probe"]
 
 
+def test_exhausted_plan_correction_is_a_measured_method_failure(incident):
+    class InvalidPlan:
+        model = "local"
+
+        def complete(self, *args):
+            proposal = plan(version("x", "publish", publish="yes"))
+            proposal["probes"][0]["item"] = "unlisted-file"
+            return proposal, 72
+
+    report = incident(InvalidPlan())
+    assert report["status"] == "invalid_response" and not report["plans"]
+    assert [event["status"] for event in report["events"]] == ["invalid_response"] * 2
+    assert report["usage"]["charged_tokens"] == 144 and report["usage"]["probes"] == 0
+
+
 def test_provider_failure_and_probe_limit_have_different_statuses(incident):
     class Offline:
         model = "disconnected"

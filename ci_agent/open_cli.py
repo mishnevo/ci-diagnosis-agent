@@ -93,7 +93,7 @@ def execute(args, *, verifier_type=Verifier):
                "report": str((out / "investigation.json").resolve())}
     if result.get("compound"):
         summary["findings"] = result["findings"]
-    for key in ("recommendation", "question", "actions"):
+    for key in ("recommendation", "question", "clarification", "actions"):
         if key in result:
             summary[key] = result[key]
     print(json.dumps(summary, ensure_ascii=False))

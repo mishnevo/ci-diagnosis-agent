@@ -229,3 +229,120 @@ def test_refuted_plan_and_missing_data_are_distinct(tmp_path, reply, inputs):
     result = demo.evaluate(tmp_path, plan, operations, costs, "adaptive")
     assert result["status"] == "insufficient_evidence" and result["open"] == ["h1"]
     assert result["location"] is None and not result["rejected"]
+
+
+@pytest.fixture
+def keyed(reply, inputs):
+    probes = []
+    for row in reply["probes"]:
+        op = {k: v for k, v in row.items() if k != "id"}
+        key, = [name for name, spec in inputs["operations"].items() if spec == op]
+        probes.append({"id": row["id"], "key": key})
+    return {**deepcopy(reply), "version": 2, "probes": probes}
+
+
+def test_keyed_and_inline_plans_give_identical_hypotheses_and_order(keyed, reply, inputs):
+    keyed["probes"].reverse()
+    before = deepcopy(keyed)
+    actual = parse_plan(keyed, **inputs)
+    assert actual == parse_plan(reply, **inputs)
+    assert keyed == before and not any("key" in row for row in reply["probes"])
+    # Referring to a comparison by key cannot bypass its source prerequisites.
+    row = keyed["hypotheses"][-1]
+    row.update(required=["q5"], predictions={"q5": ["no"]})
+    assert parse_plan(keyed, **inputs).hypotheses[-1].predictions == {
+        "copies": ("no",), "publish": ("yes",), "receive": ("yes",)}
+    row["predictions"]["q2"] = ["no"]
+    with pytest.raises(ValueError, match="same_bytes"):
+        parse_plan(keyed, **inputs)
+
+
+def test_key_is_an_exact_opaque_string_not_a_local_identifier():
+    test_name = "Module.Class#" + "x" * 460 + " [пример 2:  a.b]"
+    key = "passed:results:" + test_name
+    inputs = {"operations": {key: {"op": "passed", "source": "results", "item": test_name}},
+              "locations": ["module.py"]}
+    data = {"kind": "plan", "version": 2, "probes": [{"id": "p", "key": key}],
+            "hypotheses": [{"id": "h", "cause": "Broken output", "location": "module.py",
+                            "predictions": {"p": ["no"]}, "required": ["p"]}]}
+    plan = parse_plan(data, **inputs)
+    assert plan.probes == (key,) and plan.hypotheses[0].required == (key,)
+    assert plan.hypotheses[0].predictions == {key: ("no",)}
+    for changed in (key.upper(), key.replace("  ", " "), key + " ", key[:48]):
+        data["probes"][0]["key"] = changed
+        with pytest.raises(ValueError, match="exact key"):
+            parse_plan(data, **inputs)
+
+
+@pytest.mark.parametrize("change", [
+    {"key": None}, {"key": False}, {"key": ["produce"]}, {"key": {}}, {"key": ""},
+    {"key": "publish"}, {"key": "not_registered"}, {"source": "produce"}, {"op": "contains"},
+    {"item": "jar"}, {"argv": ["command"]}, {"seconds": 0.1}, {"id": "q2"}, {"id": "h1"},
+    {"id": "publish"}, {"id": "p" * 49},
+])
+def test_bad_key_or_mixed_operation_rejected(keyed, inputs, change):
+    keyed["probes"][0].update(change)
+    with pytest.raises(ValueError):
+        parse_plan(keyed, **inputs)
+
+
+@pytest.mark.parametrize("change", [
+    {"version": 1}, {"version": 2.0}, {"version": "2"}, {"version": True}, {"version": 3},
+    {"probes": [{"id": "a"}]}, {"probes": [{"key": "produce"}]},
+    {"probes": [{}] * 17}, {"hypotheses": [{}] * 9},
+])
+def test_keyed_envelope_keeps_strict_versions_and_limits(keyed, inputs, change):
+    with pytest.raises(ValueError):
+        parse_plan(keyed | change, **inputs)
+
+
+def test_keyed_plans_cannot_mix_alias_namespaces_or_bypass_catalogue(keyed, reply, inputs):
+    with pytest.raises(ValueError):
+        parse_plan(keyed | {"probes": [*keyed["probes"][:-1], reply["probes"][-1]]}, **inputs)
+    with pytest.raises(ValueError):
+        parse_plan(reply | {"probes": [*reply["probes"][:-1], keyed["probes"][-1]]}, **inputs)
+    duplicate = {"duplicate": inputs["operations"]["produce"]}
+    with pytest.raises(ValueError, match="Duplicate operation"):
+        parse_plan(keyed, operations=inputs["operations"] | duplicate, locations=inputs["locations"])
+    row = keyed["hypotheses"][0]
+    row.update(predictions={"produce": ["no"]}, required=["produce"])
+    with pytest.raises(ValueError, match="probe IDs"):
+        parse_plan(keyed, **inputs)
+
+
+def test_key_feedback_retries_once_charges_both_and_never_echoes_bad_key(keyed, inputs):
+    requests = []
+    invalid = deepcopy(keyed)
+    invalid["probes"][0]["key"] = "untrusted model text"
+
+    class Model:
+        def complete(self, messages, max_output, timeout):
+            prompt = messages[0]["content"]
+            assert '"version":2' in prompt and '"key"' in prompt
+            assert 'failure/error is "no"' in prompt and "suspected origin" in prompt
+            requests.append(json.loads(messages[1]["content"]))
+            return (invalid if len(requests) == 1 else keyed), 41
+
+    budget = Budget(max_tokens=16000)
+    parsed, events = request_plan(Adviser(Model()), **inputs, symptom="Failed", budget=budget, facts={})
+    assert parsed == parse_plan(keyed, **inputs)
+    assert [e["status"] for e in events] == ["invalid_response", "received"]
+    assert budget.charged_tokens == 82 and budget.model_calls == 2 and budget.probes == 0
+    assert "feedback" not in requests[0] and requests[1]["feedback"] == events[0]["feedback"]
+    assert "exact key" in requests[1]["feedback"] and "untrusted model text" not in str(requests[1])
+    assert requests[0]["operations"] == requests[1]["operations"] == inputs["operations"]
+
+    budget = Budget(max_tokens=32000, max_model_calls=5)
+    plan, events = request_plan(Adviser(Replay([invalid, invalid, keyed])), **inputs, symptom="Failed",
+                                budget=budget, facts={})
+    assert plan is None and [e["status"] for e in events] == ["invalid_response"] * 2
+    assert budget.model_calls == 2 and not budget.probes
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_stop_uses_strict_envelope_and_preserves_legacy_replay(version, inputs):
+    stop = {"kind": "stop", "version": version, "reason": "No evidence"}
+    plan, events = request_plan(Adviser(Replay([stop | {"probes": []}, stop])), **inputs,
+                                symptom="Missing", budget=Budget(max_tokens=20000), facts={})
+    assert plan is None and [e["status"] for e in events] == ["invalid_response", "insufficient_evidence"]
+    assert events[1]["reason"] == stop["reason"]

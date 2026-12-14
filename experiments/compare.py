@@ -40,7 +40,8 @@ class _SharedBaseline(Verifier):
 def _proposal(report, sha):
     if "proposal" in report:
         return report["proposal"]
-    finding = report.get("diagnosis") or {}
+    finding = (report.get("clarification") if report["status"] == "needs_clarification" else None)
+    finding = finding or report.get("diagnosis") or {}
     proposal = {"sha": sha, "location": finding.get("location"), "cause": finding.get("cause")}
     if "localization" in finding:
         proposal["localization"] = finding["localization"]

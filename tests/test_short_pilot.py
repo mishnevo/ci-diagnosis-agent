@@ -322,3 +322,17 @@ def test_malformed_action_is_charged_and_excess_cost_blocks_a_retry(endpoint):
     assert "reservation" in pilot.stopped
     _, refused = adviser.ask("oneshot", {}, budget)
     assert refused["status"] == "budget_exhausted" and len(calls) == 1
+
+
+def test_invalid_plans_count_as_unsuccessful_not_an_outage(tmp_path, endpoint):
+    server, calls = endpoint
+    server.overrides = {"choices": [{"message": {"content": '{"kind":"plan","version":1,"probes":[]}'}}]}
+    out = tmp_path / "bad_plans"
+    assert compare.main(["--short-pilot", "--max-usd", "0.10", "--out", str(out), "--provider", "chat-completions",
+                         "--modes", "D"]) == 0
+    row, = csv.DictReader((out / "results.csv").open())
+    receipt = read_json(out / "receipt.json")
+    assert row["status"] == "invalid_response" and row["passed"] == "False"
+    assert row["evaluation_status"] == "missing_proposal"
+    assert len(calls) == receipt["model_calls"] == 2
+    assert receipt["reported_tokens"] == 240 and not receipt["stop_reason"]

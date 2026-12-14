@@ -27,8 +27,9 @@ class ScriptedReplay(Replay):
             return turn, usage
         payload = json.loads(messages[-1]["content"])
         try:
-            citations = [{"id": ref["id"], "line": ref["line"]}
-                         for ref in payload["incident"]["confirmed"]["evidence"]]
+            incident = payload["incident"]
+            basis = incident["confirmed"] if "confirmed" in incident else incident["matched_evidence"]
+            citations = [{"id": ref["id"], "line": ref["line"]} for ref in basis["evidence"]]
             source = next(row["id"] for row in reversed(payload["history"])
                           if row.get("tool") == "file" and "probe" not in row and "id" in row)
         except (KeyError, StopIteration, TypeError) as exc:

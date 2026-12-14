@@ -100,7 +100,13 @@ def _trial(revision, evidence, graph, plan, policy, limit):
     report = investigate(revision, evidence, Adviser(Replay([plan])),
                          Budget(max_probes=limit, max_model_calls=1, max_tokens=32000),
                          symptom="Release version check failed", policy=policy, graph=graph)
-    if (report["status"] not in ("diagnosis_only", "budget_exhausted")
+    # The synthetic oracle knows there is one stale component. Evaluate
+    # selector localisation, not the investigator's ability to prove a cause.
+    matches = report.get("matched_hypotheses", [])
+    valid_match = (len(matches) == 1 and matches[0].get("cause_verified") is False
+                   and matches[0].get("location") in COMPONENTS and bool(matches[0].get("evidence")))
+    if (report["diagnosis"] is not None or (matches and not valid_match)
+            or report["status"] != ("insufficient_evidence" if valid_match else "budget_exhausted")
             or check(report) != report["usage"]["probes"] or len(report["plans"]) != 1
             or any(step["fact"]["value"] is None for step in report["trace"])):
         raise ValueError("Plan, evidence or trace is invalid")
@@ -123,7 +129,7 @@ def _paired(indexed, left, right):
 
 
 def _summarize(rows, layouts=LAYOUTS, strategies=POLICIES):
-    summary = {"series": "synthetic_control", "provider": "replay", "phase": "diagnosis_only",
+    summary = {"series": "synthetic_control", "provider": "replay", "phase": "selector_localization",
                "family": "release_version_drift", "scenarios": len(COMPONENTS), "runs": len(rows),
                "orders_per_scenario": math.factorial(len(COMPONENTS)),
                "equal_probe_costs": True, "layouts": {}, "paired": {}}
@@ -136,7 +142,7 @@ def _summarize(rows, layouts=LAYOUTS, strategies=POLICIES):
         for policy in strategies:
             trials = [row for row in group if row["policy"] == policy]
             indexed[policy] = {(r["scenario"], r["order_id"]): r for r in trials}
-            policies[policy] = {"runs": len(trials), "confirmed": sum(r["confirmed"] for r in trials),
+            policies[policy] = {"runs": len(trials), "matched": sum(r["matched"] for r in trials),
                                 "correct": sum(r["correct"] for r in trials),
                                 "exhausted": sum(r["status"] == "budget_exhausted" for r in trials),
                                 "correct_by_defect": {c: sum(r["correct"] for r in trials if r["defect"] == c)
@@ -146,7 +152,7 @@ def _summarize(rows, layouts=LAYOUTS, strategies=POLICIES):
                                 "mean_probes": fmean(r["probes"] for r in trials)}
             if "reserve" in strategies:
                 wrong = [r for r in trials if r["first_wrong"]]
-                policies[policy].update(false_confirmations=sum(r["confirmed"] and not r["correct"] for r in trials),
+                policies[policy].update(false_matches=sum(r["matched"] and not r["correct"] for r in trials),
                                         first_wrong_runs=len(wrong), first_wrong_correct=sum(r["correct"] for r in wrong))
         summary["layouts"].setdefault(layout, {})[str(limit)] = policies
         summary["paired"].setdefault(layout, {})[str(limit)] = _paired(indexed, "fixed", "adaptive")
@@ -163,8 +169,8 @@ def _markdown(summary):
              "заранее заданным планом Replay и равной стоимостью запросов. Качество модели и "
              "исправление кода здесь не оцениваются.", "",
              "Четыре позиции ошибки и 4! = 24 порядка регистрации дают 96 пар на каждый лимит и схему. "
-             "Перестановки не увеличивают число дефектов. Успех означает, что агент подтвердил диагноз "
-             "свидетельствами и точно указал компонент. Среднее число запросов при полном бюджете "
+             "Перестановки не увеличивают число дефектов. Успех означает, что единственная версия с совпавшими "
+             "обязательными наблюдениями указывает верный компонент. Это не доказательство причины. Среднее число запросов при полном бюджете "
              "равно сумме чтений, делённой на число запусков соответствующего режима.", ""]
     for layout, title in (("cumulative", "Каждая проверка охватывает все компоненты до неё включительно"),
                           ("independent", "Каждая проверка охватывает только свой компонент")):
@@ -185,7 +191,7 @@ def _markdown(summary):
         pairs = summary["paired"][layout][str(max(LIMITS))]
         fixed, adaptive = (full[p]["mean_probes"] for p in POLICIES)
         reduction = f"{100 * (fixed - adaptive) / fixed:.2f}".replace(".", ",")
-        lines.extend(["", f'При лимите 4 оба режима верно подтвердили диагноз в {pairs["both_correct"]} парах. '
+        lines.extend(["", f'При лимите 4 оба режима верно определили компонент в {pairs["both_correct"]} парах. '
                       f'Относительное сокращение числа чтений (fixed − adaptive) / fixed составило {reduction} %.', "",
                       "| В adaptive меньше чтений | Поровну | В adaptive больше чтений |", "| ---: | ---: | ---: |",
                       f'| {pairs["adaptive_shorter_if_both_correct"]} | {pairs["same_length_if_both_correct"]} | '
@@ -199,7 +205,7 @@ def _markdown(summary):
 
 
 def _reserve_markdown(summary):
-    lines = ["# Резерв последнего чтения для подтверждения диагноза", "",
+    lines = ["# Резерв последнего чтения для локализации сбоя", "",
              "В режиме reserve последняя проверка получает приоритет, если её результат может дать "
              "недостающее прямое свидетельство и исключить остальные версии. Фактический результат "
              "проверяется так же, как в adaptive. До последнего шага выбор одинаков.", "",
@@ -209,9 +215,9 @@ def _reserve_markdown(summary):
              "отчёт по core и web. Он различает версии, но сам не подтверждает границу.", "",
              "Перебраны все 24 порядка четырёх отчётов и 120 порядков пяти. В строках приведены "
              "успехи среди всех запусков и отдельно при ошибочной первой версии. Чтения усреднены "
-             "по всем запускам строки. Ложное подтверждение означает диагноз с неверным компонентом. "
+             "по всем запускам строки. Ложное совпадение означает выбор неверного компонента. Диагноз не устанавливается. "
              "Опыт с точными прогнозами и полными журналами не измеряет качество модели.", "",
-             "| Схема | Лимит | Порядок | Успехи | При ошибочной первой версии | Ложные подтверждения | Чтений |",
+             "| Схема | Лимит | Порядок | Успехи | При ошибочной первой версии | Ложные совпадения | Чтений |",
              "| --- | ---: | --- | ---: | ---: | ---: | ---: |"]
     names = {"independent": "Независимая", "cumulative": "Накопительная", "cross": "Перекрёстная"}
     for layout, limits in summary["layouts"].items():
@@ -220,7 +226,7 @@ def _reserve_markdown(summary):
                 mean = f'{stats["mean_probes"]:.4f}'.replace(".", ",")
                 lines.append(f'| {names[layout]} | {limit} | {policy} | {stats["correct"]}/{stats["runs"]} | '
                              f'{stats["first_wrong_correct"]}/{stats["first_wrong_runs"]} | '
-                             f'{stats["false_confirmations"]} | {mean} |')
+                             f'{stats["false_matches"]} | {mean} |')
     return "\n".join(lines) + "\n"
 
 
@@ -245,14 +251,14 @@ def run(out, *, reserve=False):
                     graph = IncidentGraph(spec, revision, evidence)
                     for limit, policy in itertools.product(LIMITS, strategies):
                         report = _trial(revision, evidence, graph, plan, policy, limit)
-                        diagnosis = report["diagnosis"] or {}
-                        location = diagnosis.get("location")
-                        confirmed = bool(report["status"] == "diagnosis_only" and location and diagnosis.get("evidence"))
+                        matches = report.get("matched_hypotheses", [])
+                        location = matches[0]["location"] if matches else None
+                        matched = bool(matches)
                         trace = [step["fact"]["source"] for step in report["trace"]]
                         row = {"scenario": number, "sha": revision.sha, "defect": defect, "layout": layout,
                                "order_id": index, "registry": " ".join(order), "limit": limit, "policy": policy,
-                               "status": report["status"], "location": location, "confirmed": confirmed,
-                               "correct": confirmed and location == defect, "probes": len(trace), "path": " ".join(trace),
+                               "status": report["status"], "location": location, "matched": matched,
+                               "correct": matched and location == defect, "probes": len(trace), "path": " ".join(trace),
                                "trace_line": len(rows) + 1}
                         if reserve:
                             row["first_wrong"] = plan["hypotheses"][0]["location"] != defect
