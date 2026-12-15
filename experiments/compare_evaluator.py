@@ -172,7 +172,7 @@ def evaluate(folder, expected, proposal, *, image=None, packet=None, investigati
             else:
                 if contract.response.get("requirement") != DISPUTED:
                     return finish("evaluation_unavailable")
-                result["question_score"] = refund_question.assess(_question_text(proposal))
+                result["question_score"] = refund_question.assess(_question_text(proposal), revision=revision)
                 passed = result["question_score"]["passed"]
             return finish("passed" if passed else "failed")
         patch = proposal.get("patch")

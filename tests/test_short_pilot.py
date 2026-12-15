@@ -336,3 +336,28 @@ def test_invalid_plans_count_as_unsuccessful_not_an_outage(tmp_path, endpoint):
     assert row["evaluation_status"] == "missing_proposal"
     assert len(calls) == receipt["model_calls"] == 2
     assert receipt["reported_tokens"] == 240 and not receipt["stop_reason"]
+
+
+@pytest.mark.parametrize("content,code", [
+    ("not-json-probe", "invalid_completion"),
+    ('{"location":"nonexistent-probe","cause":"private-probe","patch":"rejected-probe"}',
+     "invalid_localization"),
+])
+def test_one_shot_rejection_is_recorded_without_echoing_content(tmp_path, endpoint, content, code):
+    server, calls = endpoint
+    server.overrides = {"choices": [{"message": {"content": content}}]}
+    out = tmp_path / "rejected"
+    assert compare.main(["--short-pilot", "--max-usd", "0.10", "--out", str(out), "--provider", "chat-completions",
+                         "--modes", "B"]) == 0
+    row, = csv.DictReader((out / "results.csv").open())
+    record = read_json(out / row["report"])
+    assert row["status"] == "invalid_response" and row["evaluation_status"] == "missing_proposal"
+    assert record["investigation"]["rejection_code"] == code
+    assert record["proposal"] == {"sha": row["sha"]}
+    receipt = read_json(out / "receipt.json")
+    assert len(calls) == receipt["model_calls"] == 1
+    assert receipt["reported_tokens"] == 120 and not receipt["stop_reason"]
+    for path in out.rglob("*"):
+        if path.suffix in {".json", ".csv", ".md"} and path.is_file():
+            assert not any(token in path.read_text() for token in
+                           ("not-json-probe", "nonexistent-probe", "private-probe", "rejected-probe"))

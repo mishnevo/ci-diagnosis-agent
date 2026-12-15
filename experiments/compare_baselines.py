@@ -82,30 +82,36 @@ def rules(revision, evidence, start, budget):
     return _report(revision, budget, "proposed", "Confirmed transfer rule", proposal=proposal, trace=result["trace"])
 
 
-def _valid(reply, packet):
+def _rejection_code(reply, packet):
+    """Return only a fixed category, never model-supplied keys, text or validation errors."""
     if not isinstance(reply, dict):
-        return False
-    if "reason" not in reply:
+        return "invalid_schema"
+    fields = set(reply)
+    if fields != {"reason"}:
+        fields.discard("localization")
+        if fields not in ({"location", "cause", "patch"}, {"location", "cause", "question"}):
+            return "invalid_schema"
         try:
             validate_localization(reply, packet)
         except ValueError:
-            return False
-        reply = {k: v for k, v in reply.items() if k != "localization"}
+            return "invalid_localization"
     limits = {"reason": 900, "cause": 900, "location": 512, "patch": 48000, "question": 900}
-    if set(reply) not in ({"reason"}, {"location", "cause", "patch"}, {"location", "cause", "question"}):
-        return False
-    for key, value in reply.items():
+    for key in fields:
+        value = reply[key]
         if (not isinstance(value, str) or not value.strip() or "\0" in value or len(value) > limits[key]
                 or any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
                 or clean(value) != value):
-            return False
-    if "reason" in reply:
-        return True
+            return "invalid_field"
     if "question" in reply:
-        return reply["question"].rstrip().endswith("?") and any(c.isalnum() for c in reply["question"])
-    patch = reply["patch"]
-    return (len(patch.encode()) <= limits["patch"] and patch.startswith(("--- a/", "diff --git a/"))
-            and "\n+++ b/" in patch and "\n@@ " in patch)
+        question = reply["question"]
+        if not question.rstrip().endswith("?") or not any(c.isalnum() for c in question):
+            return "invalid_question"
+    if "patch" in reply:
+        patch = reply["patch"]
+        if (len(patch.encode()) > limits["patch"] or not patch.startswith(("--- a/", "diff --git a/"))
+                or "\n+++ b/" not in patch or "\n@@ " not in patch):
+            return "invalid_patch"
+    return None
 
 
 def oneshot(revision, start, adviser, budget):
@@ -116,9 +122,15 @@ def oneshot(revision, start, adviser, budget):
     reply, event = adviser.ask("oneshot", packet, budget)
     if event["status"] != "received":
         status = "budget_exhausted" if event["status"] == "budget_exceeded" else event["status"]
-        return _report(revision, budget, status, "No usable one-shot response", event=event)
-    if not _valid(reply, packet):
-        return _report(revision, budget, "invalid_response", "Invalid one-shot proposal", event=event)
+        report = _report(revision, budget, status, "No usable one-shot response", event=event)
+        if status == "invalid_response":
+            report["rejection_code"] = "invalid_completion"
+        return report
+    code = _rejection_code(reply, packet)
+    if code:
+        report = _report(revision, budget, "invalid_response", "Invalid one-shot proposal", event=event)
+        report["rejection_code"] = code
+        return report
     if "patch" in reply:
         reply = {**reply, "patch": reply["patch"].rstrip("\n") + "\n"}
     status = "abstained" if "reason" in reply else "clarification" if "question" in reply else "proposed"

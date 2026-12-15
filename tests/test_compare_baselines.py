@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ci_agent.adviser import Adviser
+from ci_agent.adviser import Adviser, InvalidCompletion
 from ci_agent.investigation import Budget
 from ci_agent.open_sources import Evidence, Revision
 from experiments.compare_baselines import oneshot, rules
@@ -70,21 +70,13 @@ class Spy:
     ({"cause": "Possible conflict", "location": "produce", "question": "Which release?"}, "clarification"),
     ({"reason": "Need more data"}, "abstained"),
     (OSError("test"), "provider_error"),
-    ({"cause": "No location", "patch": ANSWER["patch"]}, "invalid_response"),
-    ({**ANSWER, "location": "invented"}, "invalid_response"),
-    ({**ANSWER, "question": "Which release?"}, "invalid_response"),
-    ({**ANSWER, "command": "ignored"}, "invalid_response"),
-    ({**ANSWER, "cause": "x" * 901}, "invalid_response"),
-    ({**ANSWER, "patch": "unstructured"}, "invalid_response"),
-    ({**ANSWER, "patch": "\x00"}, "invalid_response"),
-    ({**ANSWER, "cause": "\ud800"}, "invalid_response"),
-    ({"kind": "inspect"}, "invalid_response"),
 ])
 def test_one_turn_even_on_failure(answer, status):
     spy = Spy(answer)
     result = oneshot(REVISION, {**START, "expected": "private label"}, Adviser(spy), Budget(max_model_calls=10))
     assert spy.payloads == [START]
     assert result["status"] == status and result["usage"]["model_calls"] == 1
+    assert "rejection_code" not in result
     assert len(result["events"]) == 1 and result["events"][0]["phase"] == "oneshot"
     assert result["usage"]["verification_runs"] == 0
     if status == "proposed":
@@ -93,12 +85,47 @@ def test_one_turn_even_on_failure(answer, status):
         assert "patch" not in result["proposal"]
 
 
+@pytest.mark.parametrize("answer,code", [
+    (InvalidCompletion(50), "invalid_completion"),
+    ({"cause": "No location", "patch": ANSWER["patch"]}, "invalid_schema"),
+    ({**ANSWER, "location": "invented"}, "invalid_localization"),
+    ({**ANSWER, "question": "Which release?"}, "invalid_schema"),
+    ({**ANSWER, "command": "ignored"}, "invalid_schema"),
+    ({**ANSWER, "rejection_code": "forged"}, "invalid_schema"),
+    ({"reason": "ok", "localization": {"symbol": "x"}}, "invalid_schema"),
+    ({"kind": "inspect"}, "invalid_schema"),
+    ({"reason": "  "}, "invalid_field"),
+    ({**ANSWER, "cause": "x" * 901}, "invalid_field"),
+    ({**ANSWER, "patch": "\x00"}, "invalid_field"),
+    ({**ANSWER, "cause": "\ud800"}, "invalid_field"),
+    ({**ANSWER, "cause": "password=private-marker"}, "invalid_field"),
+    ({"cause": "Conflict", "location": "produce", "question": "Which release"}, "invalid_question"),
+    ({**ANSWER, "patch": "unstructured"}, "invalid_patch"),
+    ({**ANSWER, "patch": ANSWER["patch"] + "Я" * 24000}, "invalid_patch"),
+])
+def test_one_turn_records_only_safe_rejection_code(answer, code):
+    spy = Spy(answer)
+    result = oneshot(REVISION, {**START, "expected": "private label"}, Adviser(spy), Budget())
+    assert spy.payloads == [START]
+    assert result["status"] == "invalid_response" and result["rejection_code"] == code
+    assert result["proposal"] == {"sha": REVISION.sha}
+    assert result["usage"]["model_calls"] == 1 and result["usage"]["verification_runs"] == 0
+    event, = result["events"]
+    assert event["phase"] == "oneshot" and event["charged_tokens"] == 50 and "rejection_code" not in event
+    if code == "invalid_completion":
+        assert event["status"] == "invalid_response" and result["reason"] == "No usable one-shot response"
+    else:
+        assert event["status"] == "received" and result["reason"] == "Invalid one-shot proposal"
+    assert not any(value in repr(result) for value in ("private-marker", "forged", "invented", "unstructured"))
+
+
 def test_one_shot_redacts_secrets_and_never_uses_another_revision(monkeypatch):
     spy = Spy({"reason": "No evidence"})
     monkeypatch.setenv("CI_AGENT_API_KEY", "synthetic-secret")
     start = {**START, "log": "Authorization: Bearer synthetic-secret"}
     assert oneshot(REVISION, {**start, "sha": "wrong"}, Adviser(spy), Budget())["status"] == "invalid_input"
-    assert oneshot(REVISION, start, Adviser(spy), Budget(max_model_calls=0))["status"] == "budget_exhausted"
+    exhausted = oneshot(REVISION, start, Adviser(spy), Budget(max_model_calls=0))
+    assert exhausted["status"] == "budget_exhausted" and "rejection_code" not in exhausted
     assert spy.payloads == []
     result = oneshot(REVISION, start, Adviser(spy), Budget())
     assert result["status"] == "abstained" and "synthetic-secret" not in repr(spy.payloads)
@@ -125,3 +152,4 @@ def test_one_turn_rejects_malformed_or_contradictory_localization(details):
     spy = Spy({**ANSWER, "localization": details})
     result = oneshot(REVISION, packet, Adviser(spy), Budget())
     assert result["status"] == "invalid_response" and "localization" not in result["proposal"]
+    assert result["rejection_code"] == "invalid_localization"
