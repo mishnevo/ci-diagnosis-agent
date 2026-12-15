@@ -78,7 +78,7 @@ class Checks:
 def run(tmp_path):
     def run(*turns, disputed=False, policy="adaptive", report="failure", verify=True,
             reproduced=True, text=b'first_day = "Sunday"', retry=False, test=TEST,
-            attachment=CHECK + ".xml", sibling=None, **limits):
+            attachment=CHECK + ".xml", sibling=None, ablation=None, **limits):
         path = tmp_path / attachment
         outcomes = {"failure": "<failure/>", "skipped": "<skipped/>", "passed": ""}
         tests = {TEST: report}
@@ -99,7 +99,7 @@ def run(tmp_path):
         service, checks = Replies(turns), Checks(disputed, reproduced, retry, test)
         budget = Budget(**({"max_tokens": 64000, "max_model_calls": len(turns) or 1} | limits))
         result = investigate(revision, evidence, Adviser(service), budget, checks if verify else None,
-                             symptom="Wrong week boundary", policy=policy, graph=graph, comparison=start)
+                             symptom="Wrong week boundary", policy=policy, graph=graph, comparison=start, ablation=ablation)
         assert checks.calls == ([None] if verify else [])
         assert check(result) == len(result["trace"])
         return result, service.requests
@@ -284,3 +284,137 @@ def test_a_discriminating_target_not_in_required_is_still_mandatory(run):
     assert {e["id"] for e in calls[1]["incident"]["matched_evidence"]["evidence"]} == {"E1", "E2"}
     assert result["events"][1]["feedback"] and len(calls) == 3
     assert result["status"] == "needs_clarification" and not result["diagnosis"]
+
+
+SIBLING = f"passed:{CHECK}:PeriodTest#test_normal"
+
+
+def tied_plan():
+    proposal = plan(CHECK, FILE)
+    proposal["probes"].append({"id": "y", "key": SIBLING})
+    for version in proposal["hypotheses"]:
+        version["predictions"]["y"] = ["yes"]
+    return proposal
+
+
+@pytest.mark.parametrize("policy", ["adaptive", "fixed", "reserve"])
+@pytest.mark.parametrize("disputed", [False, True])
+def test_duplicate_plan_with_identical_optional_predictions_allows_review(run, policy, disputed):
+    first = tied_plan()
+    turns = [ACTION] if disputed else [INSPECT, DIAGNOSE]
+    report, calls = run(first, first, *turns, disputed=disputed, policy=policy, sibling="passed")
+    assert report["planner_stop"] == "indistinguishable_tests"
+    assert [p["added"] for p in report["plans"]] == [["v0", "v1"], []]
+    assert [s["probe"] for s in report["trace"]] == [KEY]
+    assert report["references"] == {KEY: "E1"} and "confirmed" not in report["context"]
+    assert [e["phase"] for e in report["events"]] == ["plan", "plan"] + ["open"] * len(turns)
+    review = calls[2]["incident"]["matched_evidence"]
+    assert review["clarification_only"] is disputed
+    assert [e["id"] for e in review["evidence"]] == ["E1"]
+    assert report["usage"]["probes"] == len(turns)
+    if disputed:
+        assert report["status"] == "needs_clarification" and report["diagnosis"] is None
+        assert report["question"] == ACTION["question"] and not report["attempts"]
+    else:
+        assert report["status"] == "diagnosis_only" and not report["diagnosis"]["cause_verified"]
+        assert [e["id"] for e in report["diagnosis"]["evidence"]] == ["E1", "E2"]
+
+
+def test_a_productive_replan_still_gets_its_required_observation(run):
+    new = plan("other.py")
+    new["probes"][0]["key"] = SIBLING
+    result, _ = run(tied_plan(), new, ACTION, sibling="passed", disputed=True)
+    assert [s["probe"] for s in result["trace"]] == [KEY, SIBLING]
+    assert result["planner_stop"] == "catalogue_exhausted"
+
+
+def test_memory_ablation_can_reread_the_target_instead_of_using_the_duplicate(run):
+    first = tied_plan()
+    result, calls = run(first, first, dict(STOP, version=2), disputed=True, sibling="passed", ablation="memory")
+    assert [s["probe"] for s in result["trace"]] == [KEY, KEY]
+    assert len(calls) == 3 and result["status"] == "insufficient_evidence"
+    assert "planner_stop" not in result and not result["actions"]
+
+
+def test_identical_predictions_do_not_skip_a_required_control(run):
+    first = tied_plan()
+    for version in first["hypotheses"]:
+        version["required"].append("y")
+    result, _ = run(first, STOP, sibling="passed", disputed=True)
+    assert {s["probe"] for s in result["trace"]} == {KEY, SIBLING}
+    assert result["planner_stop"] == "catalogue_exhausted"
+
+
+def test_an_omitted_prediction_is_not_agreement(run):
+    first = tied_plan()
+    del first["hypotheses"][1]["predictions"]["y"]
+    result, calls = run(first, first, ACTION, sibling="passed", disputed=True)
+    assert len(calls) == 2 and result["status"] == "insufficient_evidence"
+    assert "planner_stop" not in result and not result["actions"]
+
+
+@pytest.mark.parametrize("turns, expected", [
+    ([dict(STOP, version=2)], "insufficient_evidence"),
+    ([TimeoutError()], "provider_error"),
+    ([{}, {}], "invalid_response"),
+    ([plan("other.py")], "insufficient_evidence"),  # retrospective, not a duplicate
+])
+def test_an_unsuccessful_replan_cannot_enable_review(run, turns, expected):
+    result, calls = run(tied_plan(), *turns, ACTION, disputed=True, sibling="passed")
+    assert result["status"] == expected and len(calls) == 1 + len(turns)
+    assert "planner_stop" not in result and not result["actions"]
+
+
+@pytest.mark.parametrize("settings, expected, count", [
+    ({"report": "skipped"}, "insufficient_evidence", 2),
+    ({"test": "PeriodTest#test_normal"}, "insufficient_evidence", 2),
+    ({"attachment": "another.xml"}, "insufficient_evidence", 2),
+    ({"max_probes": 1}, "budget_exhausted", 1),
+    ({"max_model_calls": 2}, "budget_exhausted", 2),
+])
+def test_indistinguishable_tests_still_need_a_failed_target_and_budget(run, settings, expected, count):
+    first = tied_plan()
+    result, calls = run(first, first, ACTION, disputed=True, sibling="passed", **settings)
+    assert result["status"] == expected and len(calls) == count
+    assert not result["actions"] and not result["diagnosis"]
+
+
+def test_duplicate_plan_does_not_authorise_unverified_claims_or_extra_turns(run):
+    first = tied_plan()
+    result, calls = run(first, first, DIAGNOSE, STOP, sibling="passed")
+    assert len(calls) == 4 and result["events"][2]["feedback"]
+    assert not result["diagnosis"] and result["status"] == "insufficient_evidence"
+    result, calls = run(first, first, INSPECT, ACTION, sibling="passed", disputed=True)
+    assert len(calls) == 3 and result["status"] == "invalid_response"
+    assert result["usage"]["probes"] == 1 and not result["actions"]
+
+
+def test_replay_checks_unread_tests_and_the_final_plan(run):
+    first = tied_plan()
+    report, _ = run(first, first, ACTION, disputed=True, sibling="passed")
+    with pytest.raises(ValueError, match="Unread operations"):
+        check(dict(report, planner_stop="catalogue_exhausted"))
+    with pytest.raises(ValueError, match="duplicate final plan"):
+        check(dict(report, plans=report["plans"][:1]))
+    for snapshot in report["plans"]:
+        del snapshot["hypotheses"][1]["predictions"][SIBLING]
+    with pytest.raises(ValueError, match="indistinguishable"):
+        check(report)
+
+
+def test_replay_needs_a_successful_replan_event_and_remaining_budget(run):
+    first = tied_plan()
+    report, _ = run(first, first, ACTION, disputed=True, sibling="passed")
+    report["events"][1]["status"] = "provider_error"
+    with pytest.raises(ValueError, match="replan event"):
+        check(report)
+    report["events"][1]["status"] = "received"
+    report["plans"][-1]["event"] = 0
+    with pytest.raises(ValueError, match="replan event"):
+        check(report)
+    report["plans"][-1]["event"] = 1
+    step = report["trace"][-1]
+    step["remaining_probes"] = 1
+    step["remaining_after"]["probes"] = 0
+    with pytest.raises(ValueError, match="budget"):
+        check(report)

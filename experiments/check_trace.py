@@ -4,6 +4,7 @@ import argparse
 import math
 from pathlib import Path
 
+from ci_agent.graph_investigation import indistinguishable_tests
 from ci_agent.observations import read_json
 from ci_agent.open_plan import Explanation
 from ci_agent.selection import GRAPH_POLICIES, Fact, Probe, compare, select
@@ -26,6 +27,25 @@ def _plans(plans, operations, forget=False):
         history.append(versions)
         previous = versions
     return history
+
+
+def _check_duplicate_stop(report, plans, previous, facts):
+    # This expansion has no following probe, so the step loop never visits it.
+    if (report.get("ablation") == "memory" or previous < 0
+            or previous != len(plans) - 2 or plans[-1] != plans[previous]):
+        raise ValueError("Expected a duplicate final plan")
+    last, events = report["plans"][-1], report["events"]
+    prior, index = report["plans"][previous]["event"], last["event"]
+    if (type(prior) is not int or type(index) is not int or not 0 <= prior < index < len(events)
+            or events[index]["phase"] != "plan" or events[index]["status"] != "received"):
+        raise ValueError("Expected a successful replan event")
+    remaining = report["trace"][-1]["remaining_after"]
+    if remaining["probes"] <= 0 or remaining["seconds"] <= 0:
+        raise ValueError("No budget for a final replan")
+    active, _ = compare(plans[-1], facts)
+    if (last["after_probes"] != len(report["trace"]) or last["added"] or last["retrospective"]
+            or not indistinguishable_tests(report["graph"]["operations"], active, facts)):
+        raise ValueError("Invalid stop on indistinguishable tests")
 
 
 def _replay(report):
@@ -99,6 +119,10 @@ def _replay(report):
         active, excluded = compare(plans[-1], facts)
         if "open" in report and (report["open"] != [h.key for h in active] or report["rejected"] != excluded):
             raise ValueError("Inconsistent final hypotheses")
+    if report.get("planner_stop") == "catalogue_exhausted" and (forget or operations.keys() - facts.keys()):
+        raise ValueError("Unread operations at catalogue exhaustion")
+    if report.get("planner_stop") == "indistinguishable_tests":
+        _check_duplicate_stop(report, plans, previous, facts)
     return len(report["trace"])
 
 
