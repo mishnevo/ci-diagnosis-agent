@@ -193,7 +193,7 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
             if not evidence or not (terminal or repair):
                 return finish(status, reason)
             result["planner_question"] = result.pop("question")
-            review = outcome_review.review_context(evidence, terminal=terminal)
+            review = outcome_review.review_context(evidence, terminal=terminal, comparison=comparison is not None)
         else:
             # Matching a pattern of passing/failing tests does not identify
             # the cause, even if it eliminated every other model hypothesis.
@@ -218,7 +218,7 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 evidence = outcome_review.matched_basis(result, graph, target, matched[0]["evidence"])
                 if not evidence:
                     return finish("insufficient_evidence", "No observation of the reproduced target test failure")
-                review = outcome_review.review_context(evidence, terminal=False)
+                review = outcome_review.review_context(evidence, terminal=False, comparison=comparison is not None)
             else:
                 result["diagnosis"] = context["confirmed"] = direct[0]
                 if not repair and not response:
@@ -315,6 +315,9 @@ def investigate(revision, source, adviser, budget, verifier=None, symptom="", *,
                 else:
                     finding = outcome_review.grounded(reply, cited, observations, comparison)
             if comparison is not None and not review:
+                # Check the raw reply before a second action can be lost in the final proposal.
+                if kind == "clarify":
+                    outcome_review.validate_non_edit(reply)
                 details = validate_localization(reply, comparison, confirmed=finding.get("location"))
                 finding = {**finding, **details}
             if response:

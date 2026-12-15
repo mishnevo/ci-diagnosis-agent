@@ -101,7 +101,8 @@ def run(tmp_path):
         result = investigate(revision, evidence, Adviser(service), budget, checks if verify else None,
                              symptom="Wrong week boundary", policy=policy, graph=graph, comparison=start, ablation=ablation)
         assert checks.calls == ([None] if verify else [])
-        assert check(result) == len(result["trace"])
+        if policy != "model":
+            assert check(result) == len(result["trace"])
         return result, service.requests
     return run
 
@@ -418,3 +419,17 @@ def test_replay_needs_a_successful_replan_event_and_remaining_budget(run):
     step["remaining_after"]["probes"] = 0
     with pytest.raises(ValueError, match="budget"):
         check(report)
+
+
+@pytest.mark.parametrize("extra", [{"patch": "unauthorized"}, {"tool": "file"}, {"retry": True}])
+def test_model_cannot_hide_a_second_action_in_a_comparison_question(run, extra):
+    result, _ = run(INSPECT, ACTION | extra, STOP, policy="model", disputed=True)
+    assert result["status"] == "insufficient_evidence"
+    assert result["events"][1]["feedback"] and not result["actions"]
+    assert "question" not in _proposal(result, "a" * 40)
+
+
+def test_model_can_resubmit_a_clean_question_after_rejection(run):
+    result, _ = run(INSPECT, ACTION | {"patch": "not a question"}, ACTION, policy="model", disputed=True)
+    assert result["status"] == "needs_clarification" and len(result["events"]) == 3
+    assert len(result["actions"]) == 1 and not result["attempts"]

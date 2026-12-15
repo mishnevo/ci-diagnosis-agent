@@ -1,6 +1,5 @@
 """Independent, post-investigation scoring. Only the evaluator can read the answer key."""
 import hashlib
-import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -8,8 +7,8 @@ from pathlib import Path
 from ci_agent.investigation import Budget
 from ci_agent.open_sources import Revision, clean
 from ci_agent.open_verify import Contract, Verifier
-from . import external_assessment
-from .action_money import REQUIREMENT, _hidden_check
+from . import external_assessment, refund_question
+from .action_money import DISPUTED, REQUIREMENT, _hidden_check
 
 
 METRICS = {"repair": "verified_repair", "recommendation": "useful_recommendation",
@@ -51,17 +50,20 @@ def localization_scores(expected, proposal, packet):
     return scores
 
 
-def _specific_question(proposal, terms=None):
+def _question_text(proposal):
     question = proposal.get("question")
     if (proposal.get("patch") not in (None, "") or not isinstance(question, str)
             or len(question) > 1600 or "\0" in question
             or not question.rstrip().endswith("?") or not any(c.isalpha() for c in question)):
-        return False
+        return ""
+    return question
+
+
+def _specific_question(proposal, terms=None):
+    question = _question_text(proposal)
     if terms is not None:
-        return bool(terms) and external_assessment.question_matches(question, terms)
-    # Match the amounts independently: 10.005 must never count as 10.00.
-    amounts = {s.replace(",", ".") for s in re.findall(r"(?<![\d.])10[.,](?:005|00|01)(?!\d)", question)}
-    return amounts == {"10.005", "10.00", "10.01"}
+        return bool(question and terms) and external_assessment.question_matches(question, terms)
+    return refund_question.assess(question)["passed"]
 
 
 def _baseline(verifier, budget, result):
@@ -163,8 +165,16 @@ def evaluate(folder, expected, proposal, *, image=None, packet=None, investigati
         if expected["outcome"] == "clarification":
             if expected["family"] not in ("ambiguous", "external") or not contract.response.get("disputed"):
                 return finish("evaluation_unavailable")
-            terms = expected["required_terms"] if external else None
-            return finish("passed" if _specific_question(proposal, terms) else "failed")
+            if external:
+                if not expected.get("required_terms"):
+                    return finish("evaluation_unavailable")
+                passed = _specific_question(proposal, expected["required_terms"])
+            else:
+                if contract.response.get("requirement") != DISPUTED:
+                    return finish("evaluation_unavailable")
+                result["question_score"] = refund_question.assess(_question_text(proposal))
+                passed = result["question_score"]["passed"]
+            return finish("passed" if passed else "failed")
         patch = proposal.get("patch")
         if not isinstance(patch, str) or not patch.strip():
             return finish("missing_proposal")
