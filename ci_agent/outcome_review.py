@@ -15,7 +15,7 @@ def outcomes_only(version, graph):
 
 def exhausted_basis(result, graph, target, disputed):
     """Only use a witnessed failed target, not a skip, outage or a voluntary stop."""
-    if result.get("planner_stop") != "catalogue_exhausted":
+    if result.get("planner_stop") not in ("catalogue_exhausted", "indistinguishable_tests"):
         return None
     if not disputed and (len(result["open"]) < 2 or
                          any(op["op"] != "passed" for op in graph.operations.values())):

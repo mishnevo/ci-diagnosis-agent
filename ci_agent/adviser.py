@@ -175,10 +175,10 @@ class ChatCompletions:
         return value, used
 
 
-RESPONSE_PROMPT = """
+_RESPONSE_TEMPLATE = """
 When incident.objective is respond, incident.response is the project's action contract.
 If disputed is true, or the requirement is ambiguous, ask a concrete question quoting the alternatives:
-{"kind":"clarify","cause":"observed conflict","evidence":[{"id":"E1","line":1}],"question":"...?"}
+{"kind":"clarify",%s"cause":"observed conflict","evidence":[{"id":"E1","line":1}],"question":"...?"}
 Never choose the answer to an open question.
 For a transient signal cite its exact numbered line from the original target log. An additional action is:
 {"kind":"retry","cause":"observed failure","evidence":[{"id":"E1","line":1}]}
@@ -187,6 +187,9 @@ Otherwise propose a minimal cumulative diff from the original revision for indep
 Respect exact configuration constraints. For application code inspect and cite the source line being changed.
 An application proposal is a recommendation for review. Never combine it with configuration changes.
 """
+# The comparison manifest hashes RESPONSE_PROMPT. Ordinary incidents have no location list.
+RESPONSE_PROMPT = _RESPONSE_TEMPLATE % '"location":"...",'
+_PLAIN_RESPONSE_PROMPT = _RESPONSE_TEMPLATE % ""
 
 LOCATION_PROMPT = """
 For the comparison, also include a string field "location" in diagnose, propose and clarify.
@@ -235,12 +238,15 @@ class Adviser:
 
     def ask(self, phase, payload, budget):
         prompt = PROMPTS[phase]
-        if phase == "open" and payload.get("incident", {}).get("objective") == "respond":
-            prompt = prompt.replace("Only these four action formats are valid:", "Base action formats:") + RESPONSE_PROMPT
-        if phase == "open" and "comparison" in payload.get("incident", {}):
-            prompt += LOCATION_PROMPT
-        if phase == "open" and "matched_evidence" in payload.get("incident", {}):
-            prompt += PROMPTS["test_review"]
+        if phase == "open":
+            incident = payload.get("incident", {})
+            if incident.get("objective") == "respond":
+                prompt = prompt.replace("Only these four action formats are valid:", "Base action formats:")
+                prompt += RESPONSE_PROMPT if "comparison" in incident else _PLAIN_RESPONSE_PROMPT
+            if "comparison" in incident:
+                prompt += LOCATION_PROMPT
+            if "matched_evidence" in incident:
+                prompt += PROMPTS["test_review"]
         payload = _wire_packet(phase, payload)
         messages = [{"role": "system", "content": prompt},
                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]

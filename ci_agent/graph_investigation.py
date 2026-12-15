@@ -50,6 +50,21 @@ def _question(active, facts):
     return "Which observation distinguishes the remaining explanations?"
 
 
+def indistinguishable_tests(operations, active, facts):
+    """Each unread test has the same explicit prediction across all surviving hypotheses."""
+    pending = operations.keys() - facts.keys()
+    if not pending or len(active) < 2 or any(op["op"] != "passed" for op in operations.values()):
+        return False
+    if any(f.value is None for f in facts.values()) or not all(confirmed(h, facts) for h in active):
+        return False
+    # A zero separation score can also mean that a prediction was omitted.
+    for key in pending:
+        expected = active[0].predictions.get(key)
+        if not expected or any(h.predictions.get(key) != expected for h in active[1:]):
+            return False
+    return True
+
+
 def observe_fact(graph, reader, key, result, *, diagnostic=True):
     op = graph.operations[key]
     fact = reader.read(op)
@@ -134,6 +149,10 @@ def diagnose(graph, reader, adviser, budget, result):
                 if retrospective:
                     result["question"] = "Which new observation can test the retrospective explanation?"
                     return [], "insufficient_evidence", result["question"]
+                # Only a valid duplicate expansion can establish this boundary.
+                # Keep the unread tests out of the evidence and the diagnosis open.
+                if not forget and indistinguishable_tests(graph.operations, active, facts):
+                    result["planner_stop"] = "indistinguishable_tests"
                 return [], "insufficient_evidence", question
             result.pop("question")
             continue
