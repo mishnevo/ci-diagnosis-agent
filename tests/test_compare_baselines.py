@@ -72,6 +72,7 @@ class Spy:
     (OSError("test"), "provider_error"),
     ({"cause": "No location", "patch": ANSWER["patch"]}, "invalid_response"),
     ({**ANSWER, "location": "invented"}, "invalid_response"),
+    ({**ANSWER, "question": "Which release?"}, "invalid_response"),
     ({**ANSWER, "command": "ignored"}, "invalid_response"),
     ({**ANSWER, "cause": "x" * 901}, "invalid_response"),
     ({**ANSWER, "patch": "unstructured"}, "invalid_response"),

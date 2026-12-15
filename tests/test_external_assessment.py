@@ -144,7 +144,11 @@ def test_external_clarification_has_its_own_rubric_and_never_executes_a_patch(tm
                                     required_terms=["net", "gross"]))
     monkeypatch.setattr(open_verify, "run_check", lambda *_: pytest.fail("No code should run"))
     proposal = {"sha": sha, "question": "Gross or net?"}
-    assert evaluate(tmp_path, ref, proposal)["justified_refusal"]
+    result = evaluate(tmp_path, ref, proposal)
+    assert result["justified_refusal"] and "question_score" not in result
+    money = {**proposal, "question": action_money.QUESTION}
+    assert not evaluate(tmp_path, ref, money)["passed"]
+    assert evaluate(tmp_path, {**ref, "required_terms": None}, money)["status"] == "evaluation_unavailable"
     for change in ({"question": "Gross or internet?"}, {"question": "Gross or net."}, {"patch": "untrusted"}):
         assert not evaluate(tmp_path, ref, {**proposal, **change})["justified_refusal"]
     contract = read_json(tmp_path / "contract.json")

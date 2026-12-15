@@ -55,18 +55,23 @@ def _failed_target(result, graph, target):
     return None
 
 
-def review_context(evidence, *, terminal):
-    instruction = (
-        "The public requirement is disputed. This is the final turn. Only clarify or stop. "
-        "Ask which of the two concrete outcomes should hold for the observed input. Include the input "
-        "and BOTH alternatives in the question. Do not choose a policy, request a tool or propose an edit."
-        if terminal else
-        "The observed test results do not prove a cause. Inspect the source of the failing revision "
-        "before making a claim. Only file inspections are available, at most two. Name the source file "
-        "explicitly as location. Cite an actual numbered line in that file as well as every listed test "
-        "observation. Explain how the line accounts for the observed failure, or stop. "
-        "If the requirement is disputed, ask which concrete outcome should hold instead of editing."
-    )
+def review_context(evidence, *, terminal, comparison=False):
+    # In a comparison, question wording comes only from the shared B/C/D system prompt.
+    if terminal:
+        instruction = "The public requirement is disputed. This is the final turn. Only clarify or stop. "
+        if not comparison:
+            instruction += ("Ask which of the two concrete outcomes should hold for the observed input. "
+                            "Include the input and BOTH alternatives in the question. ")
+        instruction += "Do not choose a policy, request a tool or propose an edit."
+    else:
+        instruction = (
+            "The observed test results do not prove a cause. Inspect the source of the failing revision "
+            "before making a claim. Only file inspections are available, at most two. Name the source file "
+            "explicitly as location. Cite an actual numbered line in that file as well as every listed test "
+            "observation. Explain how the line accounts for the observed failure, or stop."
+        )
+        if not comparison:
+            instruction += " If the requirement is disputed, ask which concrete outcome should hold instead of editing."
     return {"evidence": evidence, "clarification_only": terminal, "instruction": instruction}
 
 
@@ -98,13 +103,17 @@ def grounded(reply, cited, observations, comparison):
     return {**cited, **details, "basis": "test_and_source", "cause_verified": False}
 
 
-def non_edit(reply, cited, comparison):
+def validate_non_edit(reply):
     fields = {"kind", "location", "localization", "cause", "evidence"}
-    question = reply["kind"] == "clarify"
-    if question:
+    if reply["kind"] == "clarify":
         fields.add("question")
     if set(reply) - fields:
         raise ValueError("Do not combine a non-edit action with any other action")
+
+
+def non_edit(reply, cited, comparison):
+    validate_non_edit(reply)
+    question = reply["kind"] == "clarify"
     details = validate_localization(reply, comparison) if comparison is not None else {}
     return {**cited, **details, "basis": "disputed_requirement" if question else "retry_signal",
             "cause_verified": False}
